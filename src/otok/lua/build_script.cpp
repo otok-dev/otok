@@ -138,6 +138,16 @@ void push_dependency(lua_State* L, slice_dependency const& d, bool tool)
     lua_setfield(L, -2, "defines");
     push_values(L, d.options);
     lua_setfield(L, -2, "options");
+    // in a slice of both configurations, the slice of each (build-lua-api.md 3.6)
+    if (!d.configurations.empty()) {
+        lua_newtable(L);
+        for (auto const& [name, of] : d.configurations) {
+            push_dependency(L, *of, tool);
+            lua_setfield(L, -2, name.c_str());
+        }
+        freeze(L);
+        lua_setfield(L, -2, "configurations");
+    }
     freeze(L);
 }
 
@@ -159,6 +169,8 @@ void push_slice(lua_State* L, slice_context const& s)
     lua_setfield(L, -2, "headers");
     if (s.headers) {
         // build-lua-api.md 3.5: the paths, the programs of [toolchains] and the environment of processes only
+        push_strings(L, {});  // no configuration
+        lua_setfield(L, -2, "configurations");
         lua_pushboolean(L, s.is_tool);
         lua_setfield(L, -2, "is_tool");
         set_path(L, "source", s.source);
@@ -190,7 +202,10 @@ void push_slice(lua_State* L, slice_context const& s)
         set_string(L, "compiler", s.compiler);
     }
     set_string(L, "triple", s.triple);
-    set_string(L, "configuration", s.configuration);
+    // a slice of both configurations has none of its own (build-lua-api.md 3.6)
+    if (!s.configuration.empty()) set_string(L, "configuration", s.configuration);
+    push_strings(L, s.configurations.empty() ? std::vector<std::string>{s.configuration} : s.configurations);
+    lua_setfield(L, -2, "configurations");
     set_string(L, "linkage", s.linkage);
     if (s.c_standard) {
         lua_pushinteger(L, *s.c_standard);
@@ -230,6 +245,21 @@ void push_slice(lua_State* L, slice_context const& s)
     lua_setfield(L, -2, "ldflags");
     push_strings(L, s.toolchain.driver_flags);
     lua_setfield(L, -2, "driver_flags");
+    // what each configuration adds in a slice of both (build-lua-api.md 3.6); empty elsewhere
+    lua_newtable(L);
+    for (auto const& [name, flags] : s.toolchain.configurations) {
+        lua_newtable(L);
+        push_strings(L, flags.cflags);
+        lua_setfield(L, -2, "cflags");
+        push_strings(L, flags.cxxflags);
+        lua_setfield(L, -2, "cxxflags");
+        push_strings(L, flags.ldflags);
+        lua_setfield(L, -2, "ldflags");
+        freeze(L);
+        lua_setfield(L, -2, name.c_str());
+    }
+    freeze(L);
+    lua_setfield(L, -2, "configurations");
     push_map(L, s.toolchain.env, [L](std::string const& v) { lua_pushlstring(L, v.data(), v.size()); });
     lua_setfield(L, -2, "env");
     freeze(L);
@@ -293,6 +323,13 @@ public:
                     });
                     if (ok && !valid) ok = fail(label_ + ": data." + name + ": a data file name is letters, digits, '.', '_' and '-', not starting with '.'");
                 }
+            } else if (key == "tree") {
+                present_.insert("tree");
+                auto p = path("tree");
+                std::error_code ec;
+                if (p && !fs::is_directory(*p, ec)) p = fail(label_ + ": tree is not a directory");
+                if (p) out.tree = std::move(*p);
+                else ok = std::unexpected{p.error()};
             } else if (key == "programs") {
                 ok = programs(out);
                 std::error_code ec;
@@ -306,6 +343,13 @@ public:
             if (!ok) return std::unexpected{ok.error()};
         }
         // a tool recipe without products returns its programs only; the builder checks what its products need
+        // a tree recipe returns its tree (recipe-toml.md 3.2), and programs or nothing else
+        if (present_.contains("tree")) {
+            for (char const* other : {"libraries", "headers", "module_map", "data"}) {
+                if (present_.contains(other)) return fail(label_ + ": build returned '" + std::string{other} + "' beside 'tree', which holds everything");
+            }
+            return out;
+        }
         bool const tool = present_.contains("programs");
         if (!tool && !present_.contains("libraries")) return fail(label_ + ": build returned no 'libraries'");
         if (!tool && !present_.contains("headers")) return fail(label_ + ": build returned no 'headers'");

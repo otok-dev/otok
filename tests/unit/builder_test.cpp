@@ -47,6 +47,40 @@ namespace {
 
 target_info const* const native_targets[] = {&test::native_info()};
 
+// A module of the fake pkg-config of the build machine (recipe-toml.md 3.3)
+struct fake_module
+{
+    std::string version;
+    std::vector<std::string> requires_public, requires_private, libs;
+};
+
+// The machine's pkg-config answering for `modules`, their .pc files written into `dir` (`Libs` with their libraries);
+// counts its runs
+pkg_config_runner fake_pkg_config(std::map<std::string, fake_module> modules, std::filesystem::path dir, int* runs = nullptr)
+{
+    for (auto const& [name, m] : modules) {
+        std::string libs;
+        for (std::string const& l : m.libs) libs += " -l" + l;
+        std::ofstream{dir / (name + ".pc"), std::ios::binary} << "Name: " << name << "\nLibs: -L/usr/lib" << libs << "\nLibs.private: -lnot-linked\n";
+    }
+    return [modules, dir, runs](std::vector<std::string> const& a) -> result<pkg_config_output> {
+        if (runs) ++*runs;
+        std::string const& question = a.at(0);
+        auto const it = modules.find(a.at(1));
+        if (it == modules.end()) return pkg_config_output{1, ""};
+        auto const lines = [](std::vector<std::string> const& names) {
+            std::string out;
+            for (std::string const& n : names) out += n + " >= 1\n";
+            return pkg_config_output{0, out};
+        };
+        if (question == "--print-requires") return lines(it->second.requires_public);
+        if (question == "--print-requires-private") return lines(it->second.requires_private);
+        if (question == "--modversion") return pkg_config_output{0, it->second.version + "\n"};
+        if (question == "--variable=pcfiledir") return pkg_config_output{0, path_to_utf8(dir) + "\n"};
+        return fail("an unexpected question: " + question);
+    };
+}
+
 // A second target of the same compiler, which builds no tools: a project of several target tables
 target_info const& other_info()
 {
@@ -118,7 +152,7 @@ public:
         return {};
     }
 
-    result<toolchain_profile> profile(slice_spec const&) override
+    result<toolchain_profile> profile(slice_spec const& spec) override
     {
         std::lock_guard lock{t_.mutex};
         ++t_.profiles;
@@ -129,6 +163,8 @@ public:
         p.toolchain.env = t_.env;
         p.toolchain.env["PATH"] = "";
         p.toolchain.cflags = {"-fake"};
+        // a slice of both configurations: the flags of each (build-lua-api.md 3.6)
+        if (spec.both) p.toolchain.configurations = {{"release", {{"-O2"}, {"-O2"}, {}}}, {"debug", {{"-O0"}, {"-O0"}, {}}}};
         p.cmake_toolchain = "# the fake toolchain\n";
         p.read_paths = t_.read_paths;
         return p;
@@ -243,6 +279,10 @@ protected:
         command_context ctx{project.path(), with_other ? std::span<target_info const* const>{both_targets} : native_targets, nullptr, out, err,
             environment};
         ctx.terminal = terminal;
+        ctx.system_pkg_config = pkg_config ? pkg_config : [](std::vector<std::string> const&) -> result<pkg_config_output> {
+            return fail("the build machine has no pkg-config");
+        };
+        ctx.os_release = os_release;
         ctx.tool_roots = tool_roots;
         ctx.nested = nested;
         ctx.http = http;
@@ -285,6 +325,10 @@ protected:
     std::map<std::string, std::string> urls, hashes, env;
     std::map<std::string, std::string> versions;  // fake program в†’ what its version command prints
     int probes = 0;
+    // command_context::system_pkg_config, os_release: the machine's pkg-config and os-release (recipe-toml.md 3.3); none
+    // by default, never the host's
+    pkg_config_runner pkg_config;
+    std::string os_release;
     bool tool_roots = false;                    // command_context::tool_roots: the project's [tool-deps] built as roots
     bool nested = false;                        // command_context::nested: an install of otok publish
     http_transport http;                        // command_context::http: the requests of the stores of the build cache
@@ -1047,6 +1091,87 @@ end
         std::string::npos) << err.str();
 }
 
+// recipe-toml.md 3.2: a tree in the directory of its group, built for trees alone, and returned by recipes of trees alone
+TEST_F(builder_test, builds_trees)
+{
+    std::string const tree = "[recipe]\napi = 1\nlibrary = \"b\"\nname = \"b\"\nversion = \"2.0\"\nrevision = 1\nlicense = \"MIT\"\n"
+                             "license-files = [\"LICENSE\"]\ndescription = \"Test.\"\nconsumer = \"tree\"\n[source]\nurl = \""
+        + urls["b"] + "\"\nsha256 = \"" + hashes["b"] + "\"\n[platforms]\nsupported = [\"native\"]\nbuild-on = [\"*/cc\"]\n" + options_of_b;
+    project.write("recipes/b/recipe.toml", tree);
+    // with a pkg-config file naming the prefix, made relative before the tree's text files are checked (decision 72)
+    std::string const script = "function build(slice)\n    otok.write(slice.prefix .. '/include/b.h', 'int b;\\n')\n"
+                               "    otok.write(slice.prefix .. '/lib/pkgconfig/b.pc', 'prefix=' .. slice.prefix .. '\\nincludedir=' .. slice.prefix .. '/include\\n')\n"
+                               "    return { tree = slice.prefix }\nend\n";
+    project.write("recipes/b/build.lua", script);
+    // a library of products over it, refused before anything is built
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("a depends on b, whose recipe gives its tree (consumer = \"tree\"); only recipes of trees depend on trees (recipe-toml.md 3.2)"),
+        std::string::npos) << err.str();
+
+    project.write("otok.toml", "[otok]\nformat = 1\n[native]\nplatforms = [\"native\"]\n[deps.b]\nrecipe = { path = \"recipes/b\" }\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    std::filesystem::path const output = project.path() / "Otok";
+    EXPECT_EQ(read_file(output / "b" / machine_arch() / "include" / "b.h").value_or("?"), "int b;\n");
+    EXPECT_TRUE(std::filesystem::exists(output / "b" / "licenses" / "b" / "LICENSE"));
+    EXPECT_NE(read_file(output / ".otok-output.toml").value_or("").find(" tree b\""), std::string::npos);
+    EXPECT_EQ(read_file(output / "b" / machine_arch() / "lib" / "pkgconfig" / "b.pc").value_or("?"),
+        "prefix=${pcfiledir}/../..\nincludedir=${prefix}/include\n");
+
+    // a tree recipe returning no tree, and one of products returning one
+    project.write("recipes/b/build.lua", "function build(slice)\n    return { programs = {} }\nend\n");
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("build returned no 'tree', which a recipe of a tree returns (build-lua-api.md 8)"), std::string::npos) << err.str();
+    write_recipe("b", "2.0", script, options_of_b);
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("build returned 'tree', but its recipe has no consumer = \"tree\" (recipe-toml.md 3.2)"), std::string::npos) << err.str();
+}
+
+// build-lua-api.md 3.6, cache-key.md 3.3: a tree of both configurations in one slice on a target that builds it so, with
+// the slices of both configurations of its dependencies, given as the slice of each and packaged as one tree
+TEST_F(builder_test, builds_both_configurations_of_a_tree_in_one_slice)
+{
+    write_recipe("a", "1.0", build_lua("a"));
+    project.write("recipes/b/recipe.toml", "[recipe]\napi = 1\nlibrary = \"b\"\nname = \"b\"\nversion = \"2.0\"\nrevision = 1\nlicense = \"MIT\"\n"
+                                           "license-files = [\"LICENSE\"]\ndescription = \"Test.\"\nconsumer = \"tree\"\n[source]\nurl = \""
+            + urls["b"] + "\"\nsha256 = \"" + hashes["b"] + "\"\n[platforms]\nsupported = [\"native\"]\nbuild-on = [\"*/cc\"]\n"
+            + "[deps.a]\nversion = \">= 1\"\ndefault-recipe = \"p/a\"\n" + options_of_b);
+    project.write("recipes/b/build.lua", R"(function build(slice, options, deps)
+    assert(slice.configuration == nil, "a configuration")
+    assert(#slice.configurations == 2 and slice.configurations[1] == "release" and slice.configurations[2] == "debug")
+    assert(slice.toolchain.configurations.debug.cflags[1] == "-O0" and slice.toolchain.configurations.release.cflags[1] == "-O2")
+    assert(deps.a.configurations.debug.prefix ~= deps.a.configurations.release.prefix)
+    assert(deps.a.configurations.release.prefix == deps.a.prefix)
+    otok.write(slice.prefix .. '/include/b.h', 'int b;\n')
+    return { tree = slice.prefix }
+end
+)");
+    project.write("otok.toml", "[otok]\nformat = 1\n[native]\nplatforms = [\"native\"]\nconfigurations = [\"debug\", \"release\"]\n"
+                               "[deps.a]\nrecipe = { path = \"recipes/a\" }\n[deps.b]\nrecipe = { path = \"recipes/b\" }\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    std::string const e = err.str();
+    EXPECT_NE(e.find("building b 2.0 for native-" + machine_arch() + " (debug and release)\n"), std::string::npos) << e;
+    EXPECT_EQ(e.find("building b 2.0 for native-" + machine_arch() + " (debug)\n"), std::string::npos) << e;
+    EXPECT_NE(out.str().find("slices: 3 (0 from the cache)\n"), std::string::npos) << out.str();  // a's two and b's one
+    ASSERT_EQ(entries(slices_of("b", "2.0")), 1u);
+    EXPECT_EQ(entries(slices_of("a", "1.0")), 2u);
+    std::string key;
+    for (auto const& entry : std::filesystem::directory_iterator{slices_of("b", "2.0")}) {
+        if (entry.is_directory()) key = read_file(entry.path() / "key.txt").value_or("");
+    }
+    EXPECT_NE(key.find("configuration = debug,release\n"), std::string::npos) << key;
+    EXPECT_NE(key.find("dep.a.debug = "), std::string::npos) << key;
+    EXPECT_NE(key.find("dep.a.release = "), std::string::npos) << key;
+    std::filesystem::path const output = project.path() / "Otok";
+    EXPECT_EQ(read_file(output / "b" / machine_arch() / "include" / "b.h").value_or("?"), "int b;\n");
+    EXPECT_FALSE(std::filesystem::exists(output / "b" / (machine_arch() + "-debug")));
+
+    // one configuration: an ordinary slice
+    project.write("otok.toml", "[otok]\nformat = 1\n[native]\nplatforms = [\"native\"]\nconfigurations = [\"debug\"]\n"
+                               "[deps.a]\nrecipe = { path = \"recipes/a\" }\n[deps.b]\nrecipe = { path = \"recipes/b\" }\n");
+    EXPECT_EQ(run({"update"}), 1);  // its script asks for both
+    EXPECT_NE(err.str().find("a configuration"), std::string::npos) << err.str();
+}
+
 // The project's C and C++ standards (otok-toml.md 5.1): in the slice, after otok's flags, and in the slice key.
 TEST_F(builder_test, passes_the_standards)
 {
@@ -1229,6 +1354,96 @@ TEST_F(builder_test, checks_what_libraries_load)
     a_loads("/opt/homebrew/lib/libgen.so.3");
     EXPECT_EQ(run({"install"}), 1);
     EXPECT_NE(err.str().find(refused + "/opt/homebrew/lib/libgen.so.3" + why), std::string::npos) << err.str();
+}
+
+// What the binaries of a tree load (build-lua-api.md 8): its own, or a library of `[tree] link` (recipe-toml.md 3.2)
+TEST_F(builder_test, checks_what_trees_load)
+{
+    toolchain.system = std::set<std::string>{"libc.so.6"};
+    project.write("otok.toml", "[otok]\nformat = 1\n[native]\nplatforms = [\"native\"]\n[deps.b]\nrecipe = { path = \"recipes/b\" }\n");
+    auto const b_loads = [&](std::string const& loaded, std::string const& tree_table = "") {
+        project.write("recipes/b/recipe.toml", "[recipe]\napi = 1\nlibrary = \"b\"\nname = \"b\"\nversion = \"2.0\"\nrevision = 1\nlicense = \"MIT\"\n"
+                                               "license-files = [\"LICENSE\"]\ndescription = \"Test.\"\nconsumer = \"tree\"\n[source]\nurl = \""
+                + urls["b"] + "\"\nsha256 = \"" + hashes["b"] + "\"\n[platforms]\nsupported = [\"native\"]\nbuild-on = [\"*/cc\"]\n" + options_of_b + tree_table);
+        project.write("recipes/b/build.lua", "function build(slice)\n    otok.write(slice.prefix .. '/lib/libown.so.1', 'own')\n"
+            "    otok.write(slice.prefix .. '/plugins/platforms/libqxcb.so', " + test::lua_bytes(test::elf_image(1) + loaded + '\0') + ")\n"
+            "    return { tree = slice.prefix }\nend\n");
+    };
+    b_loads("libown.so.1");  // a file of its own tree
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    b_loads("libxcb.so.1");
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("'plugins/platforms/libqxcb.so' of the tree (" ), std::string::npos) << err.str();
+    EXPECT_NE(err.str().find("loads 'libxcb.so.1', which is neither its slice's, nor a dependency's, nor the system's: a library of the build machine, or "
+                             "of a dependency the recipe does not declare; an interface of the system taken from the machine as it is (xcb, fontconfig, "
+                             "GL) is named in [tree] link (recipe-toml.md 3.2)"),
+        std::string::npos) << err.str();
+    b_loads("libxcb.so.1", "[tree]\nlink = { libraries = [\"xcb\"] }\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+
+    // a tree built against another loads the libraries of that one's tree, as Qt SVG loads qtbase's libQt6Gui
+    project.write("otok.toml", "[otok]\nformat = 1\n[native]\nplatforms = [\"native\"]\n[deps.b]\nrecipe = { path = \"recipes/b\" }\n"
+                               "[deps.e]\nrecipe = { path = \"recipes/e\" }\n");
+    project.write("recipes/e/recipe.toml", "[recipe]\napi = 1\nlibrary = \"e\"\nname = \"e\"\nversion = \"1.0\"\nrevision = 1\nlicense = \"MIT\"\n"
+                                           "license-files = [\"LICENSE\"]\ndescription = \"Test.\"\nconsumer = \"tree\"\ntree-group = \"b\"\n[source]\nurl = \""
+        + urls["b"] + "\"\nsha256 = \"" + hashes["b"] + "\"\n[platforms]\nsupported = [\"native\"]\nbuild-on = [\"*/cc\"]\n[deps.b]\nversion = \">= 1\"\ndefault-recipe = \"x/b\"\n");
+    project.write("recipes/e/build.lua", "function build(slice)\n    otok.write(slice.prefix .. '/lib/libext.so.1', "
+        + test::lua_bytes(test::elf_image(1) + std::string{"libown.so.1"} + '\0') + ")\n    return { tree = slice.prefix }\nend\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+}
+
+// recipe-toml.md 3.3: the modules of [system] asked before the build, the missing ones named with the packages of the
+// machine's distribution, their copies the only modules of the machine pkg-config finds, their versions in the key, the
+// libraries they link loaded
+TEST_F(builder_test, takes_the_modules_of_the_system)
+{
+    toolchain.system = std::set<std::string>{"libc.so.6"};
+    project.write("otok.toml", "[otok]\nformat = 1\n[native]\nplatforms = [\"native\"]\n[deps.b]\nrecipe = { path = \"recipes/b\" }\n");
+    project.write("recipes/b/recipe.toml", "[recipe]\napi = 1\nlibrary = \"b\"\nname = \"b\"\nversion = \"2.0\"\nrevision = 1\nlicense = \"MIT\"\n"
+                                           "license-files = [\"LICENSE\"]\ndescription = \"Test.\"\nconsumer = \"tree\"\n[source]\nurl = \""
+        + urls["b"] + "\"\nsha256 = \"" + hashes["b"] + "\"\n[platforms]\nsupported = [\"native\"]\nbuild-on = [\"*/cc\"]\n" + options_of_b
+        + "[system]\npkg-config = [\"xa\", { module = \"xoff\", when = { option = \"level\", is = 7 } }]\n"
+          "packages = { debian = [\"libxa-dev\", \"libxb-dev\"], fedora = [\"xa-devel\"] }\n");
+    project.write("recipes/b/build.lua",
+        "function build(slice)\n"
+        "    local dir = slice.toolchain.env.PKG_CONFIG_LIBDIR\n"
+        "    assert(otok.exists(dir .. '/xa.pc') and otok.exists(dir .. '/xb.pc'), 'no copies in ' .. tostring(dir))\n"
+        "    otok.write(slice.prefix .. '/plugins/libplugin.so', " + test::lua_bytes(test::elf_image(1) + std::string{"libxa.so.1"} + '\0') + ")\n"
+        "    return { tree = slice.prefix }\nend\n");
+
+    // no pkg-config on the machine
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("the build machine has no pkg-config; the modules of [system] are asked of the machine's pkg-config (recipe-toml.md 3.3): "
+                             "install pkg-config (or pkgconf) and the packages that give them"),
+        std::string::npos) << err.str();
+
+    // xa missing, on a machine of a distribution like Debian
+    test::temp_dir system;
+    pkg_config = fake_pkg_config({{"xb", {"2.0", {}, {}, {"xb"}}}}, system.path());
+    os_release = "ID=ubuntu\nID_LIKE=debian\n";
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("the build machine lacks the pkg-config modules xa of [system] (recipe-toml.md 3.3); on ubuntu (debian): libxa-dev libxb-dev"),
+        std::string::npos) << err.str();
+    os_release = "ID=gentoo\n";
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("lacks the pkg-config modules xa of [system] (recipe-toml.md 3.3); the recipe names their packages for debian, fedora"),
+        std::string::npos) << err.str();
+
+    // there: xa, and xb it requires, the only modules of its pkg-config; their versions in the key; libxa loaded
+    pkg_config = fake_pkg_config({{"xa", {"1.2", {"xb"}, {}, {"xa"}}}, {"xb", {"2.0", {}, {}, {"xb"}}}}, system.path());
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    std::string keys;
+    for (auto const& entry : std::filesystem::recursive_directory_iterator{slices_of("b", "2.0")}) {
+        if (entry.path().filename() == "key.txt") keys += read_file(entry.path()).value_or("");
+    }
+    EXPECT_NE(keys.find("system.xa = 1.2\n"), std::string::npos) << keys;
+    EXPECT_NE(keys.find("system.xb = 2.0\n"), std::string::npos) << keys;
+    EXPECT_EQ(keys.find("system.xoff"), std::string::npos) << keys;
+
+    // another version of the machine's module: another slice
+    pkg_config = fake_pkg_config({{"xa", {"1.3", {"xb"}, {}, {"xa"}}}, {"xb", {"2.0", {}, {}, {"xb"}}}}, system.path());
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_NE(err.str().find("building b 2.0"), std::string::npos) << err.str();
 }
 
 // What a tool's program loads (build-lua-api.md 8): the system's, or a library of `[tool] link` (recipe-toml.md 3.1)
@@ -1626,7 +1841,7 @@ TEST_F(builder_test, writes_the_output)
         if (d.is_directory()) entry = d.path();
     }
     std::string const key = read_file(entry / "key.txt").value_or("?");
-    EXPECT_NE(key.find("packager = 12\n"), std::string::npos) << key;
+    EXPECT_NE(key.find("packager = 13\n"), std::string::npos) << key;
     EXPECT_NE(key.find("slice.native-" + machine_arch() + ".release = "), std::string::npos) << key;
     EXPECT_EQ(sha256_hex(key).substr(0, 32), entry.filename().string());
     std::string const state = read_file(output / ".otok-output.toml").value_or("?");
@@ -1846,6 +2061,11 @@ TEST(static_copies, counts_the_dynamic_libraries_and_the_products_of_deps)
     EXPECT_NE(r.errors[0].find("twice or more, each copy with its own global state: inside 'a', inside 'c'; 'b' is static as the target table falls back (why)"),
         std::string::npos) << r.errors[0];
     EXPECT_EQ(r.errors[0].find("leave 'b' out of [deps]"), std::string::npos) << r.errors[0];
+    // copies that do not disturb each other (decision 154): no error
+    b.independent_copies = true;
+    r = check_static_copies(packages);
+    EXPECT_TRUE(r.errors.empty() && r.warnings.empty());
+    b.independent_copies = false;
 
     // b in [deps] and chosen static: a warning, with a's copy and its own products
     b.direct = true;
@@ -1855,9 +2075,61 @@ TEST(static_copies, counts_the_dynamic_libraries_and_the_products_of_deps)
     EXPECT_TRUE(r.errors.empty());
     EXPECT_EQ(r.warnings, std::vector<std::string>{"the consumer gets the code of the static library 'b' twice or more, each copy with its own global state: "
                                                    "inside 'a', and through the products of [deps] ('b')"});
+    // nor a warning
+    b.independent_copies = true;
+    r = check_static_copies(packages);
+    EXPECT_TRUE(r.errors.empty() && r.warnings.empty());
 }
 
 // docs/PLAN.md decision 137: a static library inside dynamic ones alone does not exist for the consumer
+// recipe-toml.md 3.3: the modules of [system] and those they require, their versions, files and libraries, each question
+// asked once
+TEST(system_modules, are_asked_of_the_machines_pkg_config)
+{
+    test::temp_dir dir;
+    int runs = 0;
+    system_pkg_config pkg_config{fake_pkg_config({{"xa", {"1.2", {"xb"}, {}, {"xa", "xa-util"}}}, {"xb", {"2.0", {}, {"xc", "xprivate-gone"}, {"xb"}}},
+        {"xc", {"3", {}, {}, {}}}, {"xd", {"4", {"xgone"}, {}, {}}}}, dir.path(), &runs)};
+    auto asked = pkg_config.ask({"xa"});
+    ASSERT_TRUE(asked.has_value()) << asked.error().failure;
+    ASSERT_EQ(asked->modules.size(), 3u);
+    EXPECT_EQ(asked->modules[0].name, "xa");
+    EXPECT_EQ(asked->modules[0].version, "1.2");
+    EXPECT_EQ(asked->modules[0].file, dir.path() / "xa.pc");
+    EXPECT_EQ(asked->modules[1].name, "xb");
+    EXPECT_EQ(asked->modules[2].version, "3");
+    // a module of Requires.private the machine lacks is left out: a dynamic build never needs it (Ubuntu's cups.pc)
+    EXPECT_EQ(asked->modules.size(), 3u);
+    // the libraries of their Libs, not of Libs.private
+    EXPECT_EQ(asked->libraries, (std::vector<std::string>{"xa", "xa-util", "xb"}));
+    int const first = runs;
+    ASSERT_TRUE(pkg_config.ask({"xa"}).has_value());
+    EXPECT_EQ(runs, first);
+
+    // missing, among those of [system] or those they require
+    auto missing = pkg_config.ask({"xa", "nope", "never"});
+    ASSERT_FALSE(missing.has_value());
+    EXPECT_EQ(missing.error().missing, (std::vector<std::string>{"nope", "never"}));
+    auto required = pkg_config.ask({"xd"});
+    ASSERT_FALSE(required.has_value());
+    EXPECT_EQ(required.error().missing, std::vector<std::string>{"xgone"});
+
+    // no pkg-config
+    system_pkg_config none{[](std::vector<std::string> const&) -> result<pkg_config_output> { return fail("no pkg-config here"); }};
+    auto failed = none.ask({"xa"});
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error().failure, "no pkg-config here");
+}
+
+// os-release(5): ID, then the words of ID_LIKE, quoted or not
+TEST(system_modules, reads_the_distribution_of_os_release)
+{
+    EXPECT_EQ(os_release_distributions("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=\"debian foo\"\nVERSION_ID=\"26.04\"\n"),
+        (std::vector<std::string>{"ubuntu", "debian", "foo"}));
+    EXPECT_EQ(os_release_distributions("ID='fedora'\r\n"), std::vector<std::string>{"fedora"});
+    EXPECT_TRUE(os_release_distributions("").empty());
+}
+
 TEST(static_copies, hidden_packages_are_inside_dynamic_libraries_alone)
 {
     product pa{}, pb{}, pc{}, ps{};

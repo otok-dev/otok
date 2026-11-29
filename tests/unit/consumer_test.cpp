@@ -531,6 +531,48 @@ TEST(cmake_packages, give_none_of_a_library_inside_dynamic_ones_alone)
     EXPECT_NE(provider.find("is inside its dynamic libraries alone, not given to this"), std::string::npos) << provider;
 }
 
+// otok-toml.md 4.13: the packages of trees answered from the tree of the consumer's architecture and configuration
+TEST(cmake_packages, answer_the_packages_of_trees)
+{
+    output_package base;
+    base.library = "qtbase";
+    base.dir = "Qt";
+    base.tree_group = "Qt";
+    base.trees = {"x86_64", "x86_64-debug"};
+    base.tree_packages = {{"Qt6", "lib/cmake/Qt6"}, {"Qt6Core", "lib/cmake/Qt6Core"}};
+    output_package svg = base;
+    svg.library = "qtsvg";
+    svg.tree_packages = {{"Qt6Svg", "lib/cmake/Qt6Svg"}};
+    cmake_library zlib{"zlib", "1.3.2", {"z"}, {"z"}, {{"ZLIB", {{"ZLIB::ZLIB", {"z"}}}, {}, {}}}};
+    std::vector<output_package> const packages{base, svg, zlib.package};
+    auto files = cmake_package_files(packages, nullptr, "set(_otok_arch \"x86_64\")\n");
+    ASSERT_TRUE(files) << files.error().message;
+    std::string const provider = file_of(*files, "otok-provider.cmake");
+    EXPECT_NE(provider.find("set_property(GLOBAL PROPERTY _otok_provider_tree_qt6core \"Qt6Core\" \"Qt\" \"lib/cmake/Qt6Core\")\n"), std::string::npos) << provider;
+    EXPECT_NE(provider.find("set_property(GLOBAL PROPERTY _otok_provider_tree_qt6svg \"Qt6Svg\" \"Qt\" \"lib/cmake/Qt6Svg\")\n"), std::string::npos) << provider;
+    EXPECT_NE(provider.find("set_property(GLOBAL PROPERTY _otok_provider_trees_Qt \"x86_64\" \"x86_64-debug\")\n"), std::string::npos) << provider;
+    EXPECT_NE(provider.find("set(_otok_arch \"x86_64\")\n"), std::string::npos) << provider;
+    EXPECT_NE(provider.find("set_property(GLOBAL PROPERTY _otok_provider_package_zlib \"ZLIB\")\n"), std::string::npos) << provider;
+    // a tree is no library of otok-config.cmake, whose names the provider would warn of
+    EXPECT_EQ(provider.find("_otok_provider_library_qtbase"), std::string::npos) << provider;
+
+    // one name for find_package in a tree and in cmake.d, or in two groups
+    output_package clash = svg;
+    clash.tree_packages = {{"zlib", "lib/cmake/zlib"}};
+    std::vector<output_package> const with_cmake{base, clash, zlib.package};
+    auto refused = cmake_package_files(with_cmake);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().message, "the CMake package 'zlib' of the tree of qtsvg and 'ZLIB' of zlib are one for find_package; give zlib other names "
+                                       "with 'cmake' in [deps.zlib] of otok.toml (cmake = false for none)");
+    output_package other = base;
+    other.library = "other";
+    other.tree_group = "Other";
+    std::vector<output_package> const two_groups{base, other};
+    auto twice = cmake_package_files(two_groups);
+    ASSERT_FALSE(twice);
+    EXPECT_EQ(twice.error().message, "the CMake package 'Qt6' is in the trees of the groups 'Qt' and 'Other' (otok-toml.md 4.13)");
+}
+
 TEST(cmake_packages, refuse_one_package_in_two_libraries)
 {
     cmake_library a{"openssl", "4.1.0", {"ssl"}, {"ssl"}, {{"OpenSSL", {{"OpenSSL::SSL", {"ssl"}}}, {}, {}}}};

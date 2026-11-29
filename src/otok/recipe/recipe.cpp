@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <functional>
 #include <set>
 #include <tuple>
@@ -166,6 +167,8 @@ private:
     // `when = { … }`, or with `key` its `not = { … }` (recipe-toml.md 9.1)
     std::optional<condition> when(toml_table& parent, recipe const& r, tests allowed, std::string_view key = "when");
     void tool_table(toml_table& root, recipe& r);
+    void tree_table(toml_table& root, recipe& r);
+    void system_table(toml_table& root, recipe& r);
     // `libraries` of a `link` table (recipe-toml.md 3.1, 11); `runtime_hint` ends the refusal of the C++ standard library
     void link_libraries(toml_table& link, recipe const& r, tests allowed, std::vector<product_link>& out, std::string const& runtime_hint);
     void dependencies(toml_table& root, std::string_view key, bool tool, recipe& r);
@@ -173,6 +176,7 @@ private:
     void products(toml_table& root, recipe& r);
     void cmake(toml_table& root, recipe& r);
     void source_delivery(toml_table& root, recipe const& r);
+    void tree_rules(toml_table& root, recipe const& r);
     void toolchains(toml_table& root, recipe& r);
     void publish(toml_table& root, recipe& r);
 
@@ -337,6 +341,23 @@ void recipe_reader::recipe_fields(toml_table& fields, recipe& r)
         r.headers_slice = *headers;
         if (*headers) headers_slice_at_ = t->position("headers-slice");
     }
+    // copies that do not disturb each other (recipe-toml.md 3, otok-toml.md 5); for packaging only, not in index entries
+    if (auto independent = entry_ ? std::nullopt : t->boolean("independent-copies")) r.independent_copies = *independent;
+    // the tree of the library's own installation for the consumer (recipe-toml.md 3.2); not in index entries
+    if (auto consumer = entry_ ? std::nullopt : t->string("consumer")) {
+        if (*consumer == "tree") r.tree = true;
+        else if (*consumer != "products") t->error(t->position("consumer"), t->describe("consumer") + " must be \"products\" or \"tree\"");
+        if (r.tree && r.headers_slice) t->error(t->position("headers-slice"), "'headers-slice' in recipe is not for a recipe of a tree (recipe-toml.md 3.2)");
+    }
+    if (auto group = entry_ ? std::nullopt : t->string("tree-group")) {
+        bool const valid = !group->empty() && group->size() <= 64 && std::ranges::all_of(*group, [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '+' || c == '-';
+        });
+        if (!valid) t->error(t->position("tree-group"), in_quotes(*group) + " in " + t->describe("tree-group") + " is not a valid group name ([A-Za-z0-9_.+-], at most 64)");
+        if (!r.tree) t->error(t->position("tree-group"), t->describe("tree-group") + " is only for a recipe with consumer = \"tree\" (recipe-toml.md 3.2)");
+        r.tree_group = std::move(*group);
+    }
+    if (r.tree && r.tree_group.empty()) r.tree_group = r.library;
     // the standards the library builds with, as constraints of numbers (recipe-toml.md 3): ">= 99", ">= 14, <= 20"
     for (language const l : languages) {
         std::string const key{standard_key(l)};
@@ -1119,6 +1140,83 @@ void recipe_reader::tool_table(toml_table& root, recipe& r)
     t->finish();
 }
 
+// recipe-toml.md 3.2: what a tree needs of the system beyond what the target allows
+void recipe_reader::tree_table(toml_table& root, recipe& r)
+{
+    auto t = root.table("tree");
+    if (!t) return;
+    if (!r.tree) t->error(t->position(), "[tree] is only for a recipe with consumer = \"tree\" (recipe-toml.md 3.2)");
+    if (auto link = t->table("link")) {
+        link_libraries(*link, r, tests::options_and_target, r.tree_link_libraries, "which the target allows without it");
+        link->finish();
+    }
+    t->finish();
+}
+
+// recipe-toml.md 3.3: the pkg-config modules of the build machine the build takes, on the targets that build for the
+// machine's own system
+void recipe_reader::system_table(toml_table& root, recipe& r)
+{
+    auto t = root.table("system");
+    if (!t) return;
+    std::set<std::string> refused;
+    for (std::string const& platform : r.platforms) {
+        target_info const* target = target_of(platform);
+        if (target && !target->system_modules && refused.insert(target->name).second) {
+            t->error(t->position(), "[system] is for the targets that build for the machine's own system, not the platform " + in_quotes(platform)
+                + " of the target '" + target->name + "' (recipe-toml.md 3.3)");
+        }
+    }
+    if (toml::node const* modules = t->node("pkg-config")) {
+        std::string const shape = t->describe("pkg-config") + " must be an array of strings or { module, when } tables";
+        auto const* array = modules->as_array();
+        if (!array) t->error(t->position("pkg-config"), shape);
+        for (std::size_t i = 0; array && i < array->size(); ++i) {
+            toml::node const& element = (*array)[i];
+            product_link entry;
+            if (auto const* s = element.as_string()) {
+                entry.library = s->get();
+            } else if (auto const* table = element.as_table()) {
+                toml_table mt = t->nested(*table, "pkg-config[" + std::to_string(i + 1) + "]");
+                entry.library = mt.string("module", need::required).value_or("");
+                if (mt.contains("when")) entry.when = when(mt, r, tests::options_and_target);
+                mt.finish();
+            } else {
+                t->error(t->position_of(element), shape);
+                continue;
+            }
+            bool const valid = !entry.library.empty() && std::ranges::none_of(entry.library, [](char c) {
+                return std::isspace(static_cast<unsigned char>(c)) || c == ',' || c == '<' || c == '>' || c == '=' || c == '!';
+            });
+            if (!valid) t->error(t->position_of(element), in_quotes(entry.library) + " in " + t->describe("pkg-config") + " is not a name of a pkg-config module");
+            if (std::ranges::find(r.system_modules, entry.library, &product_link::library) != r.system_modules.end()) {
+                t->error(t->position_of(element), "the module " + in_quotes(entry.library) + " is listed twice in " + t->describe("pkg-config"));
+            }
+            r.system_modules.push_back(std::move(entry));
+        }
+    } else {
+        t->error(t->position(), "[system] names its modules in 'pkg-config' (recipe-toml.md 3.3)");
+    }
+    if (auto packages = t->table("packages")) {
+        for (std::string const& distribution : packages->keys()) {
+            bool const valid = std::ranges::all_of(distribution, [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            });
+            if (!valid) packages->error(packages->position(distribution), in_quotes(distribution) + " in " + t->describe("packages") + " is not an ID of os-release ([a-z0-9._-])");
+            auto names = packages->strings(distribution, need::required);
+            if (!names) continue;
+            for (std::size_t i = 0; i < names->size(); ++i) {
+                if (std::find(names->begin(), names->begin() + static_cast<std::ptrdiff_t>(i), (*names)[i]) != names->begin() + static_cast<std::ptrdiff_t>(i)) {
+                    packages->error(packages->position(distribution), "the package " + in_quotes((*names)[i]) + " is listed twice in " + packages->describe(distribution));
+                }
+            }
+            r.system_packages.emplace(distribution, std::move(*names));
+        }
+        packages->finish();
+    }
+    t->finish();
+}
+
 void recipe_reader::link_libraries(toml_table& link, recipe const& r, tests allowed, std::vector<product_link>& out, std::string const& runtime_hint)
 {
     toml::node const* libraries = link.node("libraries");
@@ -1157,8 +1255,13 @@ void recipe_reader::link_libraries(toml_table& link, recipe const& r, tests allo
 
 void recipe_reader::products(toml_table& root, recipe& r)
 {
-    // a tool recipe may have none (recipe-toml.md 3.1)
+    // a tool recipe may have none (recipe-toml.md 3.1), a recipe of a tree has none (3.2)
     bool const tool = root.contains("tool");
+    if (r.tree) {
+        if (root.contains("product")) root.error(root.position("product"), "a recipe of a tree has no [[product]]: the consumer gets its tree (recipe-toml.md 3.2)");
+        root.ignore("product");
+        return;
+    }
     auto list = root.tables("product", tool ? need::optional : need::required);
     if (!list) return;
     if (list->empty() && !tool) root.error(root.position("product"), "a recipe needs at least one [[product]]");
@@ -1336,6 +1439,13 @@ void recipe_reader::target_tables(toml_table& root, recipe& r)
 // recipe-toml.md 11.4: the names of the library's CMake packages, over its products.
 void recipe_reader::cmake(toml_table& root, recipe& r)
 {
+    if (r.tree) {
+        if (root.contains("cmake")) {
+            root.error(root.position("cmake"), "[cmake] is not for a recipe of a tree: the consumer finds the tree's own CMake packages (recipe-toml.md 3.2)");
+        }
+        root.ignore("cmake");
+        return;
+    }
     auto t = root.table("cmake");
     if (!t) return;
     r.cmake = read_cmake_packages(*t);
@@ -1348,6 +1458,23 @@ void recipe_reader::cmake(toml_table& root, recipe& r)
         }
     }
     t->finish();
+}
+
+// recipe-toml.md 3.2: the tree is the consumer's, so nothing that describes products, on the targets that deliver trees.
+void recipe_reader::tree_rules(toml_table& root, recipe const& r)
+{
+    std::string const why = " is not for a recipe of a tree (recipe-toml.md 3.2)";
+    for (target_info const* target : targets_) {
+        if (!target->trees && r.target_settings.contains(target->name)) root.error(root.position(target->name), "[" + target->name + "]" + why);
+    }
+    std::set<std::string> refused;
+    for (std::string const& platform : r.platforms) {
+        target_info const* target = target_of(platform);
+        if (target && !target->trees && refused.insert(target->name).second) {
+            root.error(root.position("platforms"), "the platform " + in_quotes(platform) + " is of the target '" + target->name
+                + "', which delivers no trees (recipe-toml.md 3.2)");
+        }
+    }
 }
 
 // recipe-toml.md 12.1: nothing is built, so nothing a build needs.
@@ -1568,11 +1695,14 @@ recipe recipe_reader::read(toml_table& root)
     // before the products, whose rules depend on whether the recipe delivers its source
     target_tables(root, r);
     tool_table(root, r);
+    tree_table(root, r);
+    system_table(root, r);
     products(root, r);
     cmake(root, r);
-    if (headers_slice_at_ && std::ranges::none_of(r.products, &product::headers_only)) {
+    if (headers_slice_at_ && !r.tree && std::ranges::none_of(r.products, &product::headers_only)) {
         root.error(*headers_slice_at_, "'headers-slice' in recipe is true, but no product has headers only (libraries = []) (recipe-toml.md 11.3)");
     }
+    if (r.tree) tree_rules(root, r);
     toolchains(root, r);
     canonical_tool_dependencies(r);
     publish(root, r);

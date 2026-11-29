@@ -56,11 +56,12 @@ The names:
 | `resource.<name>` | as `source`; only resources whose `when` holds (`recipe-toml.md` 5) |
 | `option.<name>` | the merged value as `recipe-toml.md` 8 writes it; a `file` option: `sha256:<hex>` of the file's contents, or `none` |
 | `flags.cflags`, `flags.cxxflags`, `flags.ldflags` | the project's flags for this library (`otok-toml.md` 4.3), in their order, as a TOML array (`["-DA=1", "-O3"]`); absent when empty |
-| `configuration`, `linkage`, `deployment` | `release`/`debug`, `static`/`dynamic` (`otok-toml.md` 5); `deployment` only for platforms that have one |
+| `configuration`, `linkage`, `deployment` | `release`/`debug` (`debug,release` in a slice of both configurations, 3.3), `static`/`dynamic` (`otok-toml.md` 5); `deployment` only for platforms that have one |
 | `c-standard` | the C standard of this library's target (`otok-toml.md` 5.1), `11`: the project's or the lowest the recipes allow; absent when there is none |
 | `cxx-standard` | the C++ standard of this library's target (`otok-toml.md` 5.1), `23`: the project's or the lowest the recipes allow; absent when there is none |
 | `toolchain.<name>` | the environment's compiler identity: `toolchain.xcode` and `toolchain.sdk` on Apple; `toolchain.ndk` and, in dynamic slices, `toolchain.stl` (`shared` or `static`, `otok-toml.md` 4.7) on Android; `toolchain.msvc` (`windows/msvc`) or `toolchain.clang-cl` (`*/clang-cl`), with `toolchain.crt` and `toolchain.windows-sdk`, on Windows; `toolchain.gcc` or `toolchain.clang` on Linux |
 | `toolchains.<name>` | the version found of each toolchain the recipe declares and whose `when` holds (`recipe-toml.md` 13): `toolchains.cmake = 3.31.6`; not for a toolchain a tool recipe builds (`recipe-toml.md` 13.1), which is in the key as `tool.<name>` |
+| `system.<module>` | the version (`pkg-config --modversion`) of each pkg-config module of the build machine the slice takes, those of the recipe's `[system]` whose `when` holds and the modules they require (`recipe-toml.md` 3.3): `system.xcb = 1.17.0`; absent without `[system]` |
 | `dep.<library>`, `tool.<library>`, `build-tools` | the keys of dependencies, tool dependencies and the `build_tools` entry; for a dev slice (`otok-dev-toml.md` 4), `dev:<tree hash of its prefix/>` |
 | `defines` | the defines of the dependencies' products the slice is compiled with (`build-lua-api.md` 4), in their order, as a TOML array (`["LZMA_API_STATIC"]`); absent when empty |
 | `entry` | `build` or `build_tools` |
@@ -86,6 +87,13 @@ tells the slices of a target apart: no `environment`, `host-libc`, `configuratio
 dependencies built from a headers slice too (`build-lua-api.md` 3.5). It keeps `key-format`, `toolchain-profile`, `os`,
 the library, the recipe, the source, the resources, the options, `toolchains.*`, `tool.<library>` and `entry`. Every
 slice of the package is that entry, so in the package key (4) each `slice.<slice>.<configuration>` has its key.
+
+### 3.3 Slice of both configurations
+
+A tree package built in one slice for both configurations (`build-lua-api.md` 3.6) has one key with `configuration =
+debug,release` and, for each dependency, the keys of its slices of both, `dep.<library>.debug` and
+`dep.<library>.release`, or `dep.<library>` when the dependency is built in one slice of both too. In the package key
+(4) `slice.<slice>.debug` and `slice.<slice>.release` both have it.
 
 ## 4. Package key
 
@@ -116,7 +124,8 @@ without it, so a package whose slices all come from a shared store (`cache.md` 1
 `windows` and `android`
 that is `include/`, `lib/`, `bin/` and `debug/` as each lays them out (`otok-toml.md` 4.1, 4.7, 4.8) and `otok-package.toml`
 naming their files (`otok-toml.md` 4.11), for Apple one XCFramework per library output name (and one of its headers for a dynamic library, `otok-toml.md` 4.10),
-`shims/`, `wrappers/` and `undefined-symbols/` (`otok-toml.md` 4, 4.4). Product `defines` and option values are written into
+`shims/`, `wrappers/` and `undefined-symbols/` (`otok-toml.md` 4, 4.4). A package of a tree
+(`recipe-toml.md` 3.2) holds the tree of each slice as it was built and `cmake-packages.txt` (`otok-toml.md` 4.13). Product `defines` and option values are written into
 the entry or `Package.swift` after evaluating `when`, so the merged options are part of the key. Tool
 packages have no package entry.
 

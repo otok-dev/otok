@@ -49,6 +49,14 @@ void refuse_headers_slice(lua_State* L, char const* fn)
     if (env_of(L).slice.headers) raise(L, std::string{fn} + ": the headers slice has no compiler (build-lua-api.md 3.5)");
 }
 
+// A slice of both configurations is built by otok.cmake alone, which builds every configuration (build-lua-api.md 3.6).
+void refuse_both_configurations(lua_State* L, char const* fn)
+{
+    if (env_of(L).slice.configurations.size() > 1) {
+        raise(L, std::string{fn} + ": a slice of both configurations is built by otok.cmake, which builds each (build-lua-api.md 3.6)");
+    }
+}
+
 // A library function: C++ exceptions (std::filesystem, std::bad_alloc) become Lua errors, which Lua
 // itself would turn into an anonymous failure.
 template <int (*F)(lua_State*)>
@@ -425,6 +433,7 @@ void put_driver_flags(script_env const& e, process_options& o, bool once)
 int otok_make(lua_State* L)
 {
     refuse_headers_slice(L, "otok.make");
+    refuse_both_configurations(L, "otok.make");
     luaL_checktype(L, 1, LUA_TTABLE);
     check_keys(L, 1, "otok.make", {"args", "jobs", "cwd", "env"}, true);
     script_env const& e = env_of(L);
@@ -450,10 +459,13 @@ int otok_cmake(lua_State* L)
     std::string const fn = "otok.cmake";
     check_keys(L, 1, fn, {"source", "build", "defines", "args", "generator", "targets", "install", "cwd", "env"}, false);
     script_env const& e = env_of(L);
-    std::string const generator = string_field(L, 1, "generator", fn).value_or("Ninja");
+    // a slice of both configurations: one build of every configuration, as Qt's -debug-and-release (build-lua-api.md 3.6)
+    bool const both = e.slice.configurations.size() > 1;
+    std::string const generator = string_field(L, 1, "generator", fn).value_or(both ? "Ninja Multi-Config" : "Ninja");
+    if (both && generator != "Ninja Multi-Config") raise(L, fn + ": a slice of both configurations builds with the generator 'Ninja Multi-Config', not '" + generator + "'");
     std::string const cmake = toolchain_program(L, fn, "cmake");
     // the tool of the generator, given to CMake as the one to run
-    std::string const tool = generator == "Ninja" ? toolchain_program(L, fn, "ninja") : generator == "Unix Makefiles" ? toolchain_program(L, fn, "make") : "";
+    std::string const tool = generator == "Ninja" || generator == "Ninja Multi-Config" ? toolchain_program(L, fn, "ninja") : generator == "Unix Makefiles" ? toolchain_program(L, fn, "make") : "";
     process_options o = read_process_options(L, 1, fn);
     // the toolchain file carries the flags; CMake would add these a second time (build-lua-api.md 6.2)
     if (!e.slice.cmake_toolchain.empty()) drop_given(e, o, {"CFLAGS", "CXXFLAGS", "LDFLAGS"});
@@ -467,7 +479,17 @@ int otok_cmake(lua_State* L)
     if (!e.slice.cmake_toolchain.empty()) configure.push_back("-DCMAKE_TOOLCHAIN_FILE=" + script_path(e.slice.cmake_toolchain));
     if (!tool.empty()) configure.push_back("-DCMAKE_MAKE_PROGRAM=" + tool);
     configure.push_back("-DCMAKE_INSTALL_PREFIX=" + script_path(e.slice.prefix));
-    configure.push_back("-DCMAKE_BUILD_TYPE=" + type);
+    if (both) {
+        // every configuration in one build, its default one Release (what Qt sets for itself)
+        std::string types;
+        for (std::string const& c : e.slice.configurations) types += (types.empty() ? "" : ";") + std::string{c == "debug" ? "Debug" : "Release"};
+        configure.push_back("-DCMAKE_CONFIGURATION_TYPES=" + types);
+        configure.push_back("-DCMAKE_DEFAULT_BUILD_TYPE=Release");
+        configure.push_back("-DCMAKE_CROSS_CONFIGS=all");
+        configure.push_back("-DCMAKE_DEFAULT_CONFIGS=all");
+    } else {
+        configure.push_back("-DCMAKE_BUILD_TYPE=" + type);
+    }
     configure.push_back(std::string{"-DBUILD_SHARED_LIBS="} + (e.slice.linkage == "dynamic" ? "ON" : "OFF"));
     // the project's standards (otok-toml.md 5.1): CMake then adds none of its own below them; C89 is CMake's 90
     if (e.slice.c_standard) {
@@ -506,7 +528,8 @@ int otok_cmake(lua_State* L)
     configure.push_back("-DFETCHCONTENT_FULLY_DISCONNECTED=ON");
     run_command(L, std::move(configure), o, true, false, "configure");
 
-    std::vector<std::string> build_command{cmake, "--build", build_dir, "--config", type};
+    std::vector<std::string> build_command{cmake, "--build", build_dir};
+    if (!both) build_command.insert(build_command.end(), {"--config", type});
     for (std::string& t : array_field(L, 1, "targets", fn)) {
         build_command.push_back("--target");
         build_command.push_back(std::move(t));
@@ -514,13 +537,21 @@ int otok_cmake(lua_State* L)
     std::ranges::copy(parallel_flags(e, o, std::nullopt, tool, "--parallel"), std::back_inserter(build_command));
     run_command(L, std::move(build_command), o, true, false, "build");
 
-    if (bool_field(L, 1, "install", fn).value_or(true)) run_command(L, {cmake, "--install", build_dir, "--config", type}, o, true, false, "install");
+    if (bool_field(L, 1, "install", fn).value_or(true)) {
+        std::vector<std::string> types{type};
+        if (both) {
+            types.clear();
+            for (std::string const& c : e.slice.configurations) types.push_back(c == "debug" ? "Debug" : "Release");
+        }
+        for (std::string const& t : types) run_command(L, {cmake, "--install", build_dir, "--config", t}, o, true, false, "install");
+    }
     return 0;
 }
 
 int otok_autotools(lua_State* L)
 {
     refuse_headers_slice(L, "otok.autotools");
+    refuse_both_configurations(L, "otok.autotools");
     luaL_checktype(L, 1, LUA_TTABLE);
     std::string const fn = "otok.autotools";
     check_keys(L, 1, fn, {"configure", "args", "autoreconf", "targets", "cwd", "env"}, false);
@@ -612,6 +643,7 @@ std::string jam_string(std::string_view s)
 int otok_b2(lua_State* L)
 {
     refuse_headers_slice(L, "otok.b2");
+    refuse_both_configurations(L, "otok.b2");
     luaL_checktype(L, 1, LUA_TTABLE);
     std::string const fn = "otok.b2";
     check_keys(L, 1, fn, {"b2", "args", "targets", "cwd", "env"}, false);
@@ -704,6 +736,7 @@ int otok_b2(lua_State* L)
 int otok_meson(lua_State* L)
 {
     refuse_headers_slice(L, "otok.meson");
+    refuse_both_configurations(L, "otok.meson");
     luaL_checktype(L, 1, LUA_TTABLE);
     std::string const fn = "otok.meson";
     check_keys(L, 1, fn, {"source", "build", "options", "args", "cwd", "env"}, false);
@@ -816,6 +849,7 @@ int otok_meson_cross_file(lua_State* L)
 int otok_cmake_toolchain(lua_State* L)
 {
     refuse_headers_slice(L, "otok.cmake_toolchain");
+    refuse_both_configurations(L, "otok.cmake_toolchain");
     script_env const& e = env_of(L);
     if (e.slice.cmake_toolchain.empty()) raise(L, "otok.cmake_toolchain: the target of this slice generates no CMake toolchain file");
     lua_pushstring(L, script_path(e.slice.cmake_toolchain).c_str());

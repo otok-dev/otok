@@ -84,6 +84,14 @@ struct target_info
     // and whether a project may build more than one configuration.
     std::vector<std::string> linkages{"static"};
     bool many_configurations = false;
+    // Whether it delivers libraries as their own installed trees (recipe-toml.md 3.2, otok-toml.md 4.13).
+    bool trees = false;
+    // Whether a tree package of both configurations is built in one slice for both (build-lua-api.md 3.6): Qt's debug and
+    // release libraries differ in name there, and one installation holds both.
+    bool both_configurations = false;
+    // Whether recipes take pkg-config modules of the build machine's own system, `[system]` (recipe-toml.md 3.3): a target that
+    // builds for that system.
+    bool system_modules = false;
     // Keys of its own in the project's target table, which reach its slices (slice_spec::choices).
     std::vector<target_choice> choices;
     // Where the package entry of each library goes in the target's output directory: `<packages_dir>/<library>`;

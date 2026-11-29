@@ -38,6 +38,9 @@ struct slice_spec
     // The one slice of a package of products of headers only (recipe-toml.md 11.3): no platform, architecture or compiler;
     // the builder gives its result as every slice of the package
     bool headers = false;
+    // A slice of both configurations of a tree package (build-lua-api.md 3.6): `configuration` is "release" for the target's
+    // profile, which gives the flags they share and those of each; the builder gives its result as the slice of each
+    bool both = false;
 };
 
 // The slice name of common 4: `<platform>-<arch>`; `headers` for the headers slice.
@@ -49,7 +52,7 @@ inline std::string slice_name(slice_spec const& s)
 // The slice for messages: `native-x86_64`, `native-x86_64 (debug)` (docs/PLAN.md decision 31), `headers`.
 inline std::string slice_label(slice_spec const& s)
 {
-    return slice_name(s) + (s.configuration == "debug" && !s.headers ? " (debug)" : "");
+    return slice_name(s) + (s.both ? " (debug and release)" : s.configuration == "debug" && !s.headers ? " (debug)" : "");
 }
 
 // A slice's toolchain as the target prepares it (build-lua-api.md 3, 3.1, 5).
@@ -189,6 +192,11 @@ struct output_package
     // inside dynamic libraries alone (otok-toml.md 5, docs/PLAN.md decision 137): its headers only in the output, no
     // libraries, products, targets or CMake packages for the consumer
     bool hidden = false;
+    // a tree (otok-toml.md 4.13): its group, whose directory `dir` is, the trees of the group it is in (`x86_64`,
+    // `x86_64-debug`) and the CMake packages of its own tree
+    std::string tree_group{};
+    std::vector<std::string> trees{};
+    std::vector<std::pair<std::string, std::string>> tree_packages{};  // name, directory in the tree
 };
 
 class build_target
@@ -281,6 +289,11 @@ public:
         (void)libraries;
         return {"lib", "bin", "debug", "otok-package.toml", "cmake-targets.txt"};
     }
+
+    // CMake code that refuses another system and sets `_otok_arch` to the architecture a consumer builds for, as the target
+    // names it (consumer_cmake_parts::detect): the provider chooses the tree of a group by it (otok-toml.md 4.13). Empty: the
+    // target delivers no trees.
+    virtual std::string consumer_arch_detect() const { return {}; }
 
     // Writes what the output directory `dir` needs besides the package entries and Acknowledgements.md,
     // once they are in place (Apple: Package.swift, Acknowledgements.plist). `deployment`: deployment

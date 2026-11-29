@@ -247,6 +247,33 @@ void write_if_changed(fs::path const& file, std::string const& text)
 // The pkg-config files of a slice made to find it where it is, not where it was built (build-lua-api.md 8, docs/PLAN.md
 // decision 72): the `prefix` variable that names the build's prefix becomes `${pcfiledir}/../..`, and the prefix
 // elsewhere `${prefix}` (or `${pcfiledir}/../..` in a file without that variable).
+// Why a slice cannot take the modules of its [system] (recipe-toml.md 3.3): those the machine lacks and the packages of its
+// distribution that give them, or why its pkg-config could not be asked.
+std::string system_lack_message(system_lack const& lack, recipe const& rec, std::string const& os_release)
+{
+    if (!lack.failure.empty()) {
+        return lack.failure + "; the modules of [system] are asked of the machine's pkg-config (recipe-toml.md 3.3): install pkg-config "
+            "(or pkgconf) and the packages that give them";
+    }
+    std::string names;
+    for (std::string const& m : lack.missing) names += (names.empty() ? "" : ", ") + m;
+    std::string message = "the build machine lacks the pkg-config modules " + names + " of [system] (recipe-toml.md 3.3)";
+    std::vector<std::string> const distributions = os_release_distributions(os_release);
+    for (std::string const& d : distributions) {
+        auto const it = rec.system_packages.find(d);
+        if (it == rec.system_packages.end()) continue;
+        std::string packages;
+        for (std::string const& package : it->second) packages += (packages.empty() ? "" : " ") + package;
+        return message + "; on " + distributions.front() + (d == distributions.front() ? "" : " (" + d + ")") + ": " + packages;
+    }
+    if (!rec.system_packages.empty()) {
+        std::string known;
+        for (auto const& [d, packages] : rec.system_packages) known += (known.empty() ? "" : ", ") + d;
+        message += "; the recipe names their packages for " + known;
+    }
+    return message;
+}
+
 void relocate_pkg_config(fs::path const& prefix)
 {
     std::vector<std::string> forms{path_to_utf8(prefix), slashed(prefix)};
@@ -425,6 +452,7 @@ result<std::string> detail::write_result(build_output const& out, fs::path const
     std::string text = "# What build.lua returned, relative to prefix/.\n";
     if (out.headers) text += "headers = " + relative("headers", *out.headers) + "\n";
     if (out.module_map) text += "module-map = " + relative("module-map", *out.module_map) + "\n";
+    if (out.tree) text += "tree = " + relative("tree", *out.tree) + "\n";
     auto const table = [&](char const* name, std::map<std::string, fs::path> const& paths) {
         if (paths.empty() && std::string_view{name} != "libraries") return;
         text += std::string{"\n["} + name + "]\n";
@@ -482,6 +510,10 @@ result<build_output> read_result(fs::path const& entry)
     };
     if (auto h = t["headers"].value<std::string>()) out.headers = path("headers", *h, false);
     if (auto m = t["module-map"].value<std::string>()) out.module_map = path("module-map", *m, true);
+    if (auto tr = t["tree"].value<std::string>()) {
+        out.tree = path("tree", *tr, false);
+        if (*tr == ".") out.tree = prefix;  // the prefix itself, normally
+    }
     auto const table = [&](char const* name, std::map<std::string, fs::path>& paths, bool files) {
         if (toml::table const* tt = t[name].as_table()) {
             for (auto const& [key, value] : *tt) {
@@ -563,7 +595,7 @@ std::string cmake_flags(slice_toolchain const& t)
     std::vector<std::string> asm_flags;
     for (std::string const& f : t.cflags)
         if (!f.starts_with("-std=") && !f.starts_with("/std:") && !f.starts_with("-std:")) asm_flags.push_back(f);
-    return "\n# Flags: otok's, then the project's (otok-toml.md 4.3); CMake adds no configuration flags of its own.\n"
+    std::string text = "\n# Flags: otok's, then the project's (otok-toml.md 4.3); CMake adds no configuration flags of its own.\n"
            "set(CMAKE_C_FLAGS_INIT \"" + c + "\")\n"
            "set(CMAKE_CXX_FLAGS_INIT \"" + cxx + "\")\n"
            "set(CMAKE_OBJC_FLAGS_INIT \"" + c + "\")\n"
@@ -571,12 +603,31 @@ std::string cmake_flags(slice_toolchain const& t)
            "set(CMAKE_ASM_FLAGS_INIT \"" + cmake_flags_string(asm_flags) + "\")\n"
            "set(CMAKE_EXE_LINKER_FLAGS_INIT \"" + ld + "\")\n"
            "set(CMAKE_SHARED_LINKER_FLAGS_INIT \"" + ld + "\")\n"
-           "set(CMAKE_MODULE_LINKER_FLAGS_INIT \"" + ld + "\")\n"
-           "foreach(otok_lang C CXX OBJC OBJCXX)\n"
-           "    foreach(otok_config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)\n"
-           "        set(CMAKE_${otok_lang}_FLAGS_${otok_config} \"\" CACHE STRING \"Empty: otok gives every flag\")\n"
-           "    endforeach()\n"
-           "endforeach()\n";
+           "set(CMAKE_MODULE_LINKER_FLAGS_INIT \"" + ld + "\")\n";
+    if (t.configurations.empty()) {
+        return text + "foreach(otok_lang C CXX OBJC OBJCXX)\n"
+                      "    foreach(otok_config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)\n"
+                      "        set(CMAKE_${otok_lang}_FLAGS_${otok_config} \"\" CACHE STRING \"Empty: otok gives every flag\")\n"
+                      "    endforeach()\n"
+                      "endforeach()\n";
+    }
+    // a slice of both configurations (build-lua-api.md 3.6): what each adds, Debug's for Debug and Release's for the others
+    auto const of = [&](std::string const& configuration) {
+        auto const it = t.configurations.find(configuration);
+        return it == t.configurations.end() ? slice_toolchain::configuration_flags{} : it->second;
+    };
+    text += "# Each configuration's own flags, as otok gives them (build-lua-api.md 3.6).\n";
+    for (char const* config : {"DEBUG", "RELEASE", "RELWITHDEBINFO", "MINSIZEREL"}) {
+        auto const flags = of(std::string_view{config} == "DEBUG" ? "debug" : "release");
+        std::string const cf = cmake_flags_string(flags.cflags), cxxf = cmake_flags_string(flags.cxxflags), ldf = cmake_flags_string(flags.ldflags);
+        for (auto const& [lang, value] : {std::pair{"C", cf}, std::pair{"CXX", cxxf}, std::pair{"OBJC", cf}, std::pair{"OBJCXX", cxxf}, std::pair{"ASM", cf}}) {
+            text += std::string{"set(CMAKE_"} + lang + "_FLAGS_" + config + " \"" + value + "\" CACHE STRING \"The configuration's flags of otok\")\n";
+        }
+        for (char const* kind : {"EXE", "SHARED", "MODULE"}) {
+            text += std::string{"set(CMAKE_"} + kind + "_LINKER_FLAGS_" + config + " \"" + ldf + "\" CACHE STRING \"The configuration's flags of otok\")\n";
+        }
+    }
+    return text;
 }
 
 std::string source_pin(locked_location const& l)
@@ -827,8 +878,32 @@ build_environment const* environment_of(slice_spec const& spec) noexcept
 // "a/native-x86_64", "a/native-x86_64/debug", "tool:gen/native-x86_64", "a/native-x86_64/build_tools", "a/headers".
 std::string slice_id(std::string const& library, bool tool, slice_spec const& spec, build_entry entry = build_entry::build)
 {
-    return package_key(library, tool) + "/" + slice_name(spec) + (spec.configuration == "debug" && !spec.headers ? "/debug" : "")
+    return package_key(library, tool) + "/" + slice_name(spec) + (spec.both ? "/both" : spec.configuration == "debug" && !spec.headers ? "/debug" : "")
         + (entry == build_entry::build_tools ? "/build_tools" : "");
+}
+
+// A dependency of a slice through the builder's drives (core/virtual_drives), each configuration's slice too.
+void shorten_dependency(slice_dependency& d)
+{
+    d.prefix = virtual_drives::to_virtual(d.prefix);
+    d.include = virtual_drives::to_virtual(d.include);
+    for (auto& [name, lib] : d.libraries) lib = virtual_drives::to_virtual(lib);
+    for (fs::path& dir : d.lib_dirs) dir = virtual_drives::to_virtual(dir);
+    d.bin = virtual_drives::to_virtual(d.bin);
+    for (auto& [name, of] : d.configurations) {
+        slice_dependency shortened = *of;
+        shorten_dependency(shortened);
+        of = std::make_shared<slice_dependency const>(std::move(shortened));
+    }
+}
+
+// ASCII letters in lower case: paths compared as Windows writes them in either case.
+std::string ascii_lower(std::string s)
+{
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
 }
 
 // The id of the headers slice of a package (recipe-toml.md 11.3).
@@ -905,6 +980,19 @@ std::expected<std::vector<built_package>, std::vector<error>> builder::build_all
         }
     }
 
+    // a library of products never depends on a tree: its products would hold libraries the consumer gets only from the
+    // tree's own CMake (recipe-toml.md 3.2)
+    for (resolved_package const& p : r_.packages) {
+        if (p.chosen.recipe->tree) continue;
+        for (std::string const& d : p.dependencies) {
+            resolved_package const* dp = r_.find(d, p.target);
+            if (dp && dp->chosen.recipe->tree) {
+                return failed(p.library + " depends on " + d + ", whose recipe gives its tree (consumer = \"tree\"); only recipes of trees "
+                    "depend on trees (recipe-toml.md 3.2)");
+            }
+        }
+    }
+
     // dependencies before dependents, tool packages first; only the tool packages some build uses: not those of
     // toolchains found installed (recipe-toml.md 13.1)
     std::vector<std::pair<resolved_package const*, bool>> order;
@@ -976,7 +1064,7 @@ std::expected<std::vector<built_package>, std::vector<error>> builder::build_all
                 packages.back().cmake = *entry->cmake;
             }
         }
-        if (!tool && p->chosen.recipe->products.empty() && !p->chosen.recipe->programs.empty()) {
+        if (!tool && p->chosen.recipe->products.empty() && !p->chosen.recipe->tree && !p->chosen.recipe->programs.empty()) {
             return failed(p->library + ": a tool recipe without products can only be a tool dependency (recipe-toml.md 3.1)");
         }
         // nothing to build: the target packages the patched source (recipe-toml.md 12.1)
@@ -1085,17 +1173,45 @@ std::expected<std::vector<built_package>, std::vector<error>> builder::build_all
                 add({p, tool, *tool_slice_, build_entry::build_tools, tools, {}}, tool_after);
             }
         }
+        // a tree package of both configurations, on a target that builds them in one slice: one slice of both for each
+        // platform and architecture, given as the slice of each (build-lua-api.md 3.6)
+        std::vector<std::pair<slice_spec, std::vector<slice_spec>>> built_as;  // a slice, and the slices it is given as
+        build_target const* const of_specs = specs.empty() ? nullptr : target_of_slice(targets_, specs.front());
+        bool const both = !tool && p->chosen.recipe->tree && of_specs && of_specs->info().both_configurations;
         for (slice_spec const& spec : specs) {
+            auto const debug = std::ranges::find_if(specs, [&](slice_spec const& s) {
+                return s.platform == spec.platform && s.arch == spec.arch && s.configuration == "debug";
+            });
+            if (both && spec.configuration == "release" && debug != specs.end()) {
+                slice_spec one = spec;
+                one.both = true;
+                built_as.emplace_back(one, std::vector<slice_spec>{spec, *debug});
+            } else if (!(both && spec.configuration == "debug" && std::ranges::any_of(specs, [&](slice_spec const& s) {
+                           return s.platform == spec.platform && s.arch == spec.arch && s.configuration == "release";
+                       }))) {
+                built_as.emplace_back(spec, std::vector<slice_spec>{});
+            }
+        }
+        for (auto const& [spec, aliases] : built_as) {
             std::vector<std::size_t> after = tool_after;
             if (!tools.empty()) after.push_back(index.at(tools));
             for (std::string const& d : p->dependencies) {
                 resolved_package const* dp = tool ? r_.find_tool(d) : r_.find(d, p->target);
                 if (!dp) continue;
-                if (auto it = index.find(slice_id(dp->id, tool, spec)); it != index.end()) after.push_back(it->second);
+                for (slice_spec const& of : aliases.empty() ? std::vector<slice_spec>{spec} : aliases) {
+                    if (auto it = index.find(slice_id(dp->id, tool, of)); it != index.end()) after.push_back(it->second);
+                }
             }
             std::string const id = slice_id(p->id, tool, spec);
-            slices_of[package_key(p->id, tool)].push_back(id);
+            if (aliases.empty()) slices_of[package_key(p->id, tool)].push_back(id);  // else the slices it is given as
+            std::size_t const at = tasks.size();
             add({p, tool, spec, build_entry::build, id, tools}, std::move(after));
+            for (slice_spec const& alias : aliases) {
+                std::string const alias_id = slice_id(p->id, tool, alias);
+                index.emplace(alias_id, at);
+                slices_of[package_key(p->id, tool)].push_back(alias_id);
+                tasks[at].aliases.emplace_back(alias_id, alias);
+            }
         }
     }
 
@@ -1818,7 +1934,7 @@ result<builder::slice_plan> builder::plan_slice(resolved_package const& p, bool 
         if (!spec.environment.compiler.empty()) key["environment"] = spec.environment.text();
         if (host_libc() == "musl") key["host-libc"] = "musl";  // absent elsewhere: the keys of other machines unchanged (decision 105)
         key["linkage"] = spec.linkage;
-        key["configuration"] = spec.configuration;
+        key["configuration"] = spec.both ? std::string{"debug,release"} : spec.configuration;  // cache-key.md 3.3
         if (!spec.deployment.empty()) key["deployment"] = spec.deployment;
     }
     key["library"] = p.library;
@@ -1892,6 +2008,20 @@ result<builder::slice_plan> builder::plan_slice(resolved_package const& p, bool 
             if (needed) key["toolchains." + name] = found.version;
         }
     }
+    // the pkg-config modules of the build machine the recipe takes (recipe-toml.md 3.3): their versions in the key
+    if (!rec.system_modules.empty() && !headers) {
+        std::vector<std::string> active;
+        for (product_link const& m : rec.system_modules) {
+            if (!m.when || condition_holds(*m.when, options, os, "")) active.push_back(m.library);
+        }
+        if (!active.empty()) {
+            if (!settings_.system) return fail(label + ": the pkg-config modules of its [system] cannot be asked of this machine (recipe-toml.md 3.3)");
+            auto asked = settings_.system->ask(active);
+            if (!asked) return fail(label + ": " + system_lack_message(asked.error(), rec, settings_.os_release));
+            for (system_module const& m : asked->modules) key["system." + m.name] = m.version;
+            plan.system = std::move(*asked);
+        }
+    }
     plan.project = building_tools || headers ? compile_flags{} : project_flags(p.library, tool, os);
     for (auto const& [name, flags] : {std::pair{"cflags", &plan.project.cflags}, std::pair{"cxxflags", &plan.project.cxxflags},
              std::pair{"ldflags", &plan.project.ldflags}}) {
@@ -1932,6 +2062,28 @@ result<builder::slice_plan> builder::plan_slice(resolved_package const& p, bool 
         resolved_package const* dp = tool ? tool_dependency_of(p, d.library) : r_.find(d.library, p.target);
         // the headers slice has those built from a headers slice too (build-lua-api.md 3.5)
         if (headers && (!dp || !headers_packages_.contains(package_key(dp->id, false)))) continue;
+        if (spec.both && !tool) {
+            // the slices of both configurations of the dependency, one key when it is built in one slice of both too (cache-key.md 3.3)
+            std::map<std::string, dependency_key> of;
+            for (char const* configuration : {"debug", "release"}) {
+                slice_spec one = spec;
+                one.both = false;
+                one.configuration = configuration;
+                auto const dep = dp ? find(slice_id(dp->id, false, one)) : std::nullopt;
+                if (!dep) return fail(label + ": its dependency '" + d.library + "' was not built for " + slice_label(one));
+                of.emplace(configuration, *dep);
+            }
+            dependency_key const& r = of.at("release");
+            dependency_key const& g = of.at("debug");
+            if (r.known && g.known && r.key == g.key) {
+                key["dep." + d.library] = take(r);
+            } else {
+                key["dep." + d.library + ".debug"] = take(g);
+                key["dep." + d.library + ".release"] = take(r);
+            }
+            add_defines(plan.inherited, r.defines);
+            continue;
+        }
         auto const dep = dp ? find(slice_id(dp->id, tool, tool ? *tool_slice_ : spec)) : std::nullopt;
         if (!dep) return fail(label + ": its dependency '" + d.library + "' was not built for " + slice_label(spec));
         key["dep." + d.library] = take(*dep);
@@ -1962,7 +2114,7 @@ result<builder::slice_plan> builder::plan_slice(resolved_package const& p, bool 
     }
     add_defines(plan.defines, plan.inherited);
     plan.entry = cache_.root() / "builds" / p.library / (rec.version->str() + "-r" + std::to_string(rec.revision)) / "slices" / plan.hex.substr(0, 32);
-    plan.work_name = p.library + "-" + slice_name(spec) + (spec.configuration == "debug" ? "-debug" : "") + (building_tools ? "-tools" : tool ? "-tool" : "");
+    plan.work_name = p.library + "-" + slice_name(spec) + (spec.both ? "-both" : spec.configuration == "debug" ? "-debug" : "") + (building_tools ? "-tools" : tool ? "-tool" : "");
     // a dev slice: built every time in its work directory, kept in dev/, which is its entry (otok-dev-toml.md 4)
     if (plan.dev) plan.entry = cache_.root() / "dev" / cache_store::project_key(project_dir_) / plan.work_name;
     return plan;
@@ -1982,9 +2134,12 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
     // a slice this one needs: built before it started (the executor's order), or now, when the plan thought it not needed
     // (cache.md 12.2: the slices of a package found in a cache need nothing of theirs); `dep_failure` the error of building it
     std::optional<error> dep_failure;
-    auto const find_built = [&](resolved_package const* dp, bool tool_dep) -> built_slice const* {
+    auto const find_built = [&](resolved_package const* dp, bool tool_dep, slice_spec const* of = nullptr) -> built_slice const* {
         if (!dp) return nullptr;
-        std::string const id = slice_id(dp->id, tool_dep, tool_dep ? *tool_slice_ : spec);
+        // a slice of both configurations looks for the release slice unless told otherwise (build-lua-api.md 3.6)
+        slice_spec release = spec;
+        release.both = false;
+        std::string const id = slice_id(dp->id, tool_dep, tool_dep ? *tool_slice_ : of ? *of : release);
         {
             std::lock_guard lock{mutex_};
             if (auto const it = built_.find(id); it != built_.end()) return &it->second;
@@ -2094,6 +2249,23 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         if (d.when && !condition_holds(*d.when, options, os, platform)) continue;
         resolved_package const* dp = tool ? tool_dependency_of(p, d.library) : r_.find(d.library, p.target);
         if (headers && (!dp || !headers_packages_.contains(package_key(dp->id, false)))) continue;
+        if (spec.both && !tool) {
+            // the release slice of the dependency, and each configuration's (build-lua-api.md 3.6)
+            slice_dependency both_of;
+            for (char const* configuration : {"release", "debug"}) {
+                slice_spec one = spec;
+                one.both = false;
+                one.configuration = configuration;
+                built_slice const* dep = find_built(dp, false, &one);
+                if (dep_failure) return std::unexpected{*dep_failure};
+                if (!dep || !dp) return fail(label + ": its dependency '" + d.library + "' was not built for " + slice_label(one));
+                slice_dependency of = dependency_of(*dep, *dp, c);
+                if (std::string_view{configuration} == "release") both_of = of;
+                both_of.configurations.emplace(configuration, std::make_shared<slice_dependency const>(std::move(of)));
+            }
+            slice.deps.emplace(d.library, std::move(both_of));
+            continue;
+        }
         built_slice const* dep = find_built(dp, tool);
         if (dep_failure) return std::unexpected{*dep_failure};
         if (!dep || !dp) return fail(label + ": its dependency '" + d.library + "' was not built for " + slice_label(spec));
@@ -2132,13 +2304,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
 
     // what the build is given of the cache, through its drive (core/virtual_drives)
     if (!builds_drive_.empty()) {
-        auto const shorten = [](slice_dependency& d) {
-            d.prefix = virtual_drives::to_virtual(d.prefix);
-            d.include = virtual_drives::to_virtual(d.include);
-            for (auto& [name, lib] : d.libraries) lib = virtual_drives::to_virtual(lib);
-            for (fs::path& dir : d.lib_dirs) dir = virtual_drives::to_virtual(dir);
-            d.bin = virtual_drives::to_virtual(d.bin);
-        };
+        auto const shorten = [](slice_dependency& d) { shorten_dependency(d); };
         for (auto& [name, d] : slice.deps) shorten(d);
         for (auto& [name, d] : slice.tool_deps) shorten(d);
         for (auto& [name, program] : built_toolchains) program = virtual_drives::to_virtual(program);
@@ -2395,7 +2561,8 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             slice.compiler = spec.environment.compiler;
         }
         slice.triple = profile->triple;
-        slice.configuration = spec.configuration;
+        slice.configuration = spec.both ? std::string{} : spec.configuration;
+        if (spec.both) slice.configurations = {"release", "debug"};  // build-lua-api.md 3.6
         slice.linkage = spec.linkage;
         slice.is_tool = tool;
         slice.source = base / "source";
@@ -2433,6 +2600,18 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         // the headers slice: the environment of processes only, without the compilers (build-lua-api.md 3.5)
         if (headers) slice.toolchain.env = headers_slice_env(profile->toolchain.env);
         else slice.toolchain = profile->toolchain;
+        // the modules of [system] and those they require, the only ones of the machine pkg-config finds (recipe-toml.md 3.3)
+        if (plan.system && !headers) {
+            fs::path const dir = slice.build / "otok-system-pkgconfig";
+            std::error_code system_ec;
+            fs::create_directories(long_path(dir), system_ec);
+            if (system_ec) return failed("cannot create '" + slashed(dir) + "': " + system_ec.message());
+            for (system_module const& m : plan.system->modules) {
+                fs::copy_file(m.file, long_path(dir / path_from_utf8(m.name + ".pc")), fs::copy_options::overwrite_existing, system_ec);
+                if (system_ec) return failed("cannot copy '" + slashed(m.file) + "' of [system]: " + system_ec.message());
+            }
+            slice.toolchain.env["PKG_CONFIG_LIBDIR"] = path_to_utf8(dir);
+        }
         // the static archives inside a dynamic library, hidden in it (otok-toml.md 5.2)
         if (!tool && !headers && !building_tools && spec.linkage == "dynamic") {
             auto const archives = hidden_archives(r_, p, c, os, platform, [&](resolved_package const& dp) { return find_built(&dp, false); });
@@ -2653,6 +2832,9 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         for (std::string const& w : built->warnings) say("warning: " + label + " " + slice_label(spec) + ": " + w);
         // the headers slice serves products of headers only (recipe-toml.md 11.3)
         if (headers && !built->libraries.empty()) return failed("the headers slice returned libraries (build-lua-api.md 3.5)");
+        // a recipe of a tree returns its tree, and only it does (recipe-toml.md 3.2)
+        if (!building_tools && rec.tree && !built->tree) return failed("build returned no 'tree', which a recipe of a tree returns (build-lua-api.md 8)");
+        if (!building_tools && !rec.tree && built->tree) return failed("build returned 'tree', but its recipe has no consumer = \"tree\" (recipe-toml.md 3.2)");
         // what the target makes of them before anything links against them: Apple's frameworks (otok-toml.md 4.10)
         if (!building_tools && !headers) {
             if (auto ok = target->prepare_libraries(p.library, built->libraries, spec); !ok) return failed(ok.error().message);
@@ -2663,6 +2845,58 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         for (fs::path const& dir : {base, work, cache_.root(), virtual_drives::to_virtual(cache_.root())}) {
             leaks.push_back(path_to_utf8(dir));
             leaks.push_back(slashed(dir));
+        }
+        // names fixed at link time must not lead into this build (docs/PLAN.md decision 31)
+        auto const leading = [&](load_names const& names) -> std::optional<std::string> {
+            std::vector<std::string> fixed = names.needed;
+            fixed.insert(fixed.end(), names.search.begin(), names.search.end());
+            fixed.push_back(names.id);
+            for (std::string const& fixed_name : fixed) {
+                if (std::ranges::any_of(leaks, [&](std::string const& dir) { return fixed_name.find(dir) != std::string::npos; })) return fixed_name;
+            }
+            return std::nullopt;
+        };
+        // every binary of a tree is checked as returned libraries and programs are, and no text file of it names this build
+        // (build-lua-api.md 8)
+        // pkg-config files no longer name the prefix (decision 72), before a tree's text files are checked for it
+        relocate_pkg_config(slice.prefix);
+        std::vector<fs::path> tree_binaries;  // its dynamic libraries and programs, for the check of what they load
+        if (built->tree) {
+            std::vector<std::string> lowered;
+            for (std::string const& l : leaks) lowered.push_back(ascii_lower(l));
+            std::vector<std::string> naming;
+            fs::path const root = long_path(*built->tree);
+            for (auto it = fs::recursive_directory_iterator{root, ec}; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+                std::error_code fec;
+                if (it->is_symlink(fec) || !it->is_regular_file(fec)) continue;
+                fs::path const file = it->path();
+                std::string const in_tree = slashed(file.lexically_relative(root));
+                binary_kind const kind = binary_kind_of(file);
+                if (kind == binary_kind::elf_shared || kind == binary_kind::macho_dylib) {
+                    if (auto const fixed = leading(load_names_of(file))) {
+                        return failed("'" + in_tree + "' of the tree names '" + *fixed + "' (an install name, RPATH or NEEDED entry), which leads into "
+                            "otok's directories: the consumer's executable must choose where libraries are");
+                    }
+                    tree_binaries.push_back(file);
+                }
+                if (kind == binary_kind::archive || kind == binary_kind::elf_shared || kind == binary_kind::macho_dylib) {
+                    if (auto ok = target->check_library(file, spec); !ok) return failed("'" + in_tree + "' of the tree: " + ok.error().message);
+                } else if (kind == binary_kind::unknown) {
+                    auto contents = read_file(file);
+                    if (!contents || contents->find('\0') != std::string::npos) continue;  // not text
+                    std::string const low = ascii_lower(*contents);
+                    if (std::ranges::any_of(lowered, [&](std::string const& dir) { return low.find(dir) != std::string::npos; })) naming.push_back(in_tree);
+                }
+            }
+            if (ec) return failed("cannot read the tree '" + slashed(*built->tree) + "': " + ec.message());
+            if (!naming.empty()) {
+                std::ranges::sort(naming);
+                std::string listed;
+                for (std::size_t i = 0; i < naming.size() && i < 10; ++i) listed += "\n  " + naming[i];
+                if (naming.size() > 10) listed += "\n  … and " + std::to_string(naming.size() - 10) + " more";
+                return failed("text files of the tree name the work directory or otok's cache, which are gone once it is built; the recipe removes "
+                    "or fixes them (build-lua-api.md 8):" + listed);
+            }
         }
         for (auto const& [name, lib] : built->libraries) {
             std::string const what = "the library '" + name + "' (" + slashed(lib) + ")";
@@ -2680,16 +2914,10 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
                 return failed(what + " is neither a static archive nor a dynamic library");
             }
             if (kind == binary_kind::elf_shared || kind == binary_kind::macho_dylib) {
-                // names fixed at link time must not lead into this build (docs/PLAN.md decision 31)
                 load_names const names = load_names_of(lib);
-                std::vector<std::string> fixed = names.needed;
-                fixed.insert(fixed.end(), names.search.begin(), names.search.end());
-                fixed.push_back(names.id);
-                for (std::string const& fixed_name : fixed) {
-                    if (std::ranges::any_of(leaks, [&](std::string const& dir) { return fixed_name.find(dir) != std::string::npos; })) {
-                        return failed(what + " names '" + fixed_name + "' (an install name, RPATH or NEEDED entry), which leads into otok's directories: "
-                            + "the consumer's executable must choose where libraries are");
-                    }
+                if (auto const fixed = leading(names)) {
+                    return failed(what + " names '" + *fixed + "' (an install name, RPATH or NEEDED entry), which leads into otok's directories: "
+                        + "the consumer's executable must choose where libraries are");
                 }
                 if (kind == binary_kind::macho_dylib && !names.id.starts_with("@rpath/")) {
                     return failed(what + " has the install name '" + names.id + "', not '@rpath/…': the consumer's executable must choose where it is");
@@ -2800,19 +3028,27 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
                         add_install_name(lib);
                     }
                     for (auto const& [name, runtime] : dep->output.runtimes) add_dir(runtime.parent_path(), false);
+                    // a tree's libraries are its files: Qt SVG's libQt6Svg loads libQt6Gui of qtbase's tree (recipe-toml.md 3.2)
+                    if (dep->output.tree) add_dir(*dep->output.tree, true);
                     pending.insert(pending.end(), dp->dependencies.begin(), dp->dependencies.end());
                 }
                 return *known;
             };
-            // a library of the products' `link` (recipe-toml.md 11), or of `[tool] link` (3.1): `z` is libz.so.1 or libz.1.dylib
+            // a library of the products' `link` (recipe-toml.md 11), of `[tool] link` (3.1) or of `[tree] link` (3.2): `z` is libz.so.1
+            // or libz.1.dylib
             auto const linked = [&](std::string const& file) {
                 auto const names = [&](product_link const& l) { return file.starts_with("lib" + l.library + "."); };
-                return std::ranges::any_of(rec.tool_link_libraries, names)
+                // or one the modules of [system] link (recipe-toml.md 3.3)
+                if (plan.system && std::ranges::any_of(plan.system->libraries, [&](std::string const& l) { return file.starts_with("lib" + l + "."); })) {
+                    return true;
+                }
+                return std::ranges::any_of(rec.tool_link_libraries, names) || std::ranges::any_of(rec.tree_link_libraries, names)
                     || std::ranges::any_of(rec.products, [&](product const& prod) { return std::ranges::any_of(prod.link_libraries, names); });
             };
             std::vector<std::pair<std::string, fs::path>> loading;
             for (auto const& [name, lib] : built->libraries) loading.emplace_back("the library '" + name + "'", lib);
             for (auto const& [name, program] : built->programs) loading.emplace_back("the program '" + name + "'", program);
+            for (fs::path const& file : tree_binaries) loading.emplace_back("'" + slashed(file.lexically_relative(long_path(*built->tree))) + "' of the tree", file);
             for (auto const& [what, file] : loading) {
                 for (std::string const& loaded : load_names_of(file).needed) {
                     if (target->system_library(loaded, spec)) continue;
@@ -2823,12 +3059,13 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
                     if (!name.empty() && (known_names().contains(name) || linked(name))) continue;
                     return failed(what + " (" + slashed(file) + ") loads '" + loaded + "', which is neither its slice's, nor a dependency's, nor the system's: "
                         + "a library of the build machine, or of a dependency the recipe does not declare; an interface of the system "
-                        + "taken from the machine as it is (crypt, pam) is named in 'link' of a product or in [tool] link (recipe-toml.md 3.1, 11)");
+                        + (rec.tree ? std::string{"taken from the machine as it is (xcb, fontconfig, GL) is named in [tree] link (recipe-toml.md 3.2)"}
+                                    : std::string{"taken from the machine as it is (crypt, pam) is named in 'link' of a product or in [tool] link "
+                                                  "(recipe-toml.md 3.1, 11)"}));
                 }
             }
         }
 
-        relocate_pkg_config(slice.prefix);
 
         // before the prefix moves: an entry whose result.toml would be damaged is never made (cache.md 6.2)
         auto const result_text = detail::write_result(*built, slice.prefix, slice.virtual_paths);

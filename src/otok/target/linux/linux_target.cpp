@@ -151,6 +151,7 @@ public:
     target_info const& info() const override { return linux::info(); }
 
     std::string tool_arch() const override { return machine_arch; }
+    std::string consumer_arch_detect() const override { return detail::cmake_parts().detect; }
 
     result<void> find_compiler(build_environment const& environment) override
     {
@@ -377,6 +378,8 @@ target_info const& info()
         .tool_platform = "linux",
         .linkages = {"static", "dynamic"},
         .many_configurations = true,
+        .trees = true,
+        .system_modules = true,
         .choices = {},
         .packages_dir = "",  // the output directory itself: <output>/<library> (otok-toml.md 4.1)
         .read_recipe_table = {},

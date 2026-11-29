@@ -1,0 +1,30 @@
+# A library its consumers use through its own installation (recipe-toml.md 3.2): a CMake package with targets and a
+# function of its own, finding the library of products it links with find_dependency.
+[recipe]
+api = 1
+library = "tree-base"
+name = "tree-base"
+variant = "all"
+version = "1.0"
+revision = 1
+license = "MIT"
+license-files = ["LICENSE"]
+description = "A tiny C library for otok's tests, delivered as its tree."
+consumer = "tree"
+tree-group = "Trees"
+
+[source]
+url = "https://example.com/tree-base-1.0.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[platforms]
+supported = ["linux", "windows"]
+build-on = ["linux/gcc", "linux/clang", "windows/msvc", "windows/clang-cl"]
+
+[deps.plain]
+version = ">= 1"
+default-recipe = "apotocki/plain"
+
+[toolchains]
+cmake = ">= 3.20"
+ninja = ">= 1.10"

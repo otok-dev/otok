@@ -7,6 +7,7 @@
 // (apple_target_test). Until decision 82 the development target `native` did this.
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstdlib>
@@ -1102,6 +1103,106 @@ TEST(host_target, gives_cmake_packages_under_their_usual_names)
     EXPECT_NE(p.run({"install"}), 0);
     EXPECT_NE(p.err.str().find("'cmake' in deps.tiny-a names the product 'Nope', which the recipe of tiny-a does not have"), std::string::npos)
         << p.err.str();
+}
+
+// Libraries delivered as their own installed trees (otok-toml.md 4.13, docs/PLAN.md decision 152): the trees of a group laid
+// over each other, their CMake packages with their own functions found through the provider, and through it the package of a
+// library of products that a tree's package finds itself.
+TEST(host_target, delivers_trees)
+{
+    host_project p{"tree"};
+    if (std::string const missing = p.missing_tools(); !missing.empty()) GTEST_SKIP() << missing;
+
+    ASSERT_EQ(p.run({"install"}), 0) << p.err.str() << p.out.str();
+    std::string const arch{machine_arch};
+    for (char const* file : {"lib/cmake/TreeBase/TreeBaseConfig.cmake", "lib/cmake/TreeBase/TreeBaseMacros.cmake", "lib/cmake/TreeExt/TreeExtConfig.cmake",
+             "include/tree_base.h", "include/tree_ext.h", "share/treebase/greeting.txt"}) {
+        EXPECT_TRUE(std::filesystem::exists(p.output("Trees/" + arch + "/" + file))) << file;
+    }
+    EXPECT_TRUE(std::filesystem::exists(p.output("Trees/licenses/tree-base/LICENSE")));
+    EXPECT_TRUE(std::filesystem::exists(p.output("Trees/licenses/tree-ext/LICENSE")));
+    EXPECT_FALSE(std::filesystem::exists(p.output("tree-base")));
+    EXPECT_TRUE(std::filesystem::exists(p.output("cmake.d/Plain/PlainConfig.cmake")));
+    std::string const acknowledgements = read_file(p.output("Acknowledgements.md")).value_or("");
+    EXPECT_NE(acknowledgements.find("tree-ext"), std::string::npos) << acknowledgements;
+    // nothing of the trees in otok-config.cmake: they are for CMake through their own packages
+    EXPECT_EQ(read_file(p.output("otok-config.cmake")).value_or("").find("tree"), std::string::npos);
+
+    std::string const main_c = "#include \"tree_ext.h\"\n#include \"tree_base.h\"\nint main(void) { return tree_ext_value() + TREEBASE_APP; }\n";
+    std::string const lists =
+        "find_package(TreeExt REQUIRED)\n"
+        "if(NOT EXISTS \"${TREEBASE_GREETING}\")\n  message(FATAL_ERROR \"no greeting: '${TREEBASE_GREETING}'\")\nendif()\n"
+        "treebase_add_app(app main.c)\n"
+        "target_link_libraries(app PRIVATE TreeExt::treeext)\n";
+    std::vector<std::string> const provider{"-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=" + path_to_utf8(p.output("otok-provider.cmake").generic_u8string())};
+    auto code = p.run_cmake_project(main_c, lists, "Release", "Ninja", {}, provider);
+    ASSERT_TRUE(code) << code.error().message;
+    EXPECT_EQ(*code, 33);  // 10 + 2 + 20 + 1
+
+    // nothing changed: the group stays as it is
+    ASSERT_EQ(p.run({"install"}), 0) << p.err.str() << p.out.str();
+    EXPECT_TRUE(std::filesystem::exists(p.output("Trees/" + arch + "/lib/cmake/TreeExt/TreeExtConfig.cmake")));
+
+    // a tree left: the group made again without it
+    std::string manifest = p.manifest();
+    manifest.erase(manifest.find("[deps.tree-ext]"), manifest.find("[deps.tree-base]") - manifest.find("[deps.tree-ext]"));
+    p.write("otok.toml", manifest);
+    ASSERT_EQ(p.run({"install"}), 0) << p.err.str() << p.out.str();
+    EXPECT_FALSE(std::filesystem::exists(p.output("Trees/" + arch + "/lib/cmake/TreeExt")));
+    EXPECT_FALSE(std::filesystem::exists(p.output("Trees/licenses/tree-ext")));
+    EXPECT_TRUE(std::filesystem::exists(p.output("Trees/" + arch + "/lib/cmake/TreeBase/TreeBaseConfig.cmake")));
+
+    // a text file of a tree naming the build: refused, with the file
+    std::string const script = "function build(slice, options, deps)\n    otok.cmake{}\n"
+                               "    otok.write(slice.prefix .. '/share/treebase/where.txt', slice.build)\n    return { tree = slice.prefix }\nend\n";
+    p.write("recipes/tree-base/build.lua", script);
+    EXPECT_NE(p.run({"install"}), 0);
+    EXPECT_NE(p.err.str().find("text files of the tree name the work directory or otok's cache"), std::string::npos) << p.err.str();
+    EXPECT_NE(p.err.str().find("share/treebase/where.txt"), std::string::npos) << p.err.str();
+}
+
+// Trees of both configurations (build-lua-api.md 3.6, otok-toml.md 4.13): on Windows one slice of both, one tree that the
+// Visual Studio generator links in Debug and in Release, with the CRT of each; on Linux a tree of each, chosen by
+// CMAKE_BUILD_TYPE.
+TEST(host_target, delivers_trees_of_both_configurations)
+{
+    host_project p{"tree"};
+    if (std::string const missing = p.missing_tools(); !missing.empty()) GTEST_SKIP() << missing;
+    std::string manifest = p.manifest();
+    std::string const build_on = std::string_view{host} == "windows" ? "build-on = [\"windows/msvc\"]\n" : "build-on = [\"linux/gcc\"]\n";
+    manifest.insert(manifest.find(build_on) + build_on.size(), "configurations = [\"debug\", \"release\"]\n");
+    p.write("otok.toml", manifest);
+
+    ASSERT_EQ(p.run({"install"}), 0) << p.err.str() << p.out.str();
+    std::string const arch{machine_arch};
+    bool const windows = std::string_view{host} == "windows";
+    bool const both = p.err.str().find("building tree-base 1.0 for windows-" + arch + " (debug and release)") != std::string::npos;
+    EXPECT_EQ(both, windows) << p.err.str();
+    EXPECT_EQ(std::filesystem::exists(p.output("Trees/" + arch + "-debug")), !windows);
+    // as otok metadata tells it (metadata.md 3.3.1)
+    ASSERT_EQ(p.run({"metadata"}), 0) << p.err.str();
+    nlohmann::json const doc = nlohmann::json::parse(p.out.str());
+    for (nlohmann::json const& pkg : doc["packages"]) {
+        if (pkg["library"] != "tree-base" && pkg["library"] != "plain") continue;
+        nlohmann::json const& o = pkg["outputs"].at(0);
+        if (pkg["library"] == "plain") {
+            EXPECT_TRUE(o["tree"].is_null());
+            continue;
+        }
+        EXPECT_EQ(o["tree"]["group"], "Trees");
+        EXPECT_EQ(o["tree"]["trees"], windows ? nlohmann::json::array({arch}) : nlohmann::json::array({arch, arch + "-debug"}));
+        EXPECT_TRUE(o["dir"].get<std::string>().ends_with("/Otok/Trees")) << o["dir"];
+        EXPECT_TRUE(o["products"].empty());
+    }
+    std::string const main_c = "#include \"tree_ext.h\"\n#include \"tree_base.h\"\nint main(void) { return tree_ext_value() + TREEBASE_APP; }\n";
+    std::string const lists = "find_package(TreeExt REQUIRED)\ntreebase_add_app(app main.c)\ntarget_link_libraries(app PRIVATE TreeExt::treeext)\n";
+    std::vector<std::string> const provider{"-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=" + path_to_utf8(p.output("otok-provider.cmake").generic_u8string())};
+    std::string const generator = windows ? "Visual Studio 18 2026" : "Ninja";
+    for (auto const& [configuration, expected] : {std::pair{"Debug", 133}, std::pair{"Release", 33}}) {
+        auto code = p.run_cmake_project(main_c, lists, configuration, generator, {}, provider);
+        ASSERT_TRUE(code) << configuration << ": " << code.error().message;
+        EXPECT_EQ(*code, expected) << configuration;
+    }
 }
 
 // Dynamic libraries for consumers (otok-toml.md 4.11): imported shared libraries, the DLLs beside the program on Windows

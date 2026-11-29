@@ -66,7 +66,7 @@ result<publish_project> make_publish_project(recipe const& r, locked_location co
     publish_project project;
     toml::table manifest;
     manifest.insert("otok", toml::table{{"format", 1}});
-    project.tool = !r.programs.empty() && r.products.empty();
+    project.tool = !r.programs.empty() && r.products.empty() && !r.tree;
     toml::array const build_on = string_array(std::vector<std::string>{environment.text()});
     // the target table: the target's defaults (Apple's deployment versions) and the recipe's [publish.<target>], with the
     // platforms, environment and output of the publication

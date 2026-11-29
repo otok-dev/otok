@@ -36,6 +36,7 @@
     <ClInclude Include="$(OtokRoot)src\otok\builder\consumer.hpp" />
     <ClInclude Include="$(OtokRoot)src\otok\builder\dev_tree.hpp" />
     <ClInclude Include="$(OtokRoot)src\otok\builder\target.hpp" />
+    <ClInclude Include="$(OtokRoot)src\otok\builder\system_modules.hpp" />
     <ClInclude Include="$(OtokRoot)src\otok\builder\toolchains.hpp" />
     <ClInclude Include="$(OtokRoot)src\otok\cache\inputs.hpp" />
     <ClInclude Include="$(OtokRoot)src\otok\cache\shared.hpp" />
@@ -102,6 +103,7 @@
     <ClCompile Include="$(OtokRoot)src\otok\builder\cmake_packages.cpp" />
     <ClCompile Include="$(OtokRoot)src\otok\builder\consumer.cpp" />
     <ClCompile Include="$(OtokRoot)src\otok\builder\dev_tree.cpp" />
+    <ClCompile Include="$(OtokRoot)src\otok\builder\system_modules.cpp" />
     <ClCompile Include="$(OtokRoot)src\otok\builder\toolchains.cpp" />
     <ClCompile Include="$(OtokRoot)src\otok\cache\inputs.cpp" />
     <ClCompile Include="$(OtokRoot)src\otok\cache\shared.cpp" />

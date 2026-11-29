@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -32,6 +33,12 @@ struct slice_toolchain
     // also the first of cflags, cxxflags and ldflags
     std::vector<std::string> driver_flags;
     env_vars env;                                             // what otok.run starts processes with
+    // In a slice of both configurations (build-lua-api.md 3.6): what each adds to the flags above, which they share
+    struct configuration_flags
+    {
+        std::vector<std::string> cflags, cxxflags, ldflags;
+    };
+    std::map<std::string, configuration_flags> configurations;
 };
 
 // One entry of `deps` or `deps.tools` (build-lua-api.md 4).
@@ -47,6 +54,9 @@ struct slice_dependency
     // the defines of its products and of its dependencies', in the compiler flags of the slice too (build-lua-api.md 4)
     std::vector<std::string> defines;
     std::map<std::string, option_data> options;
+    // in a slice of both configurations (build-lua-api.md 3.6): each configuration's slice of the dependency; the fields
+    // above are its release slice's
+    std::map<std::string, std::shared_ptr<slice_dependency const>> configurations;
 };
 
 struct slice_context
@@ -61,7 +71,8 @@ struct slice_context
     std::string environment, host, compiler;
     std::string host_libc;       // "glibc" or "musl" on a Linux build machine, nil in `slice` elsewhere (decision 105)
     std::string triple;          // "arm64-apple-ios15.0-simulator"
-    std::string configuration = "release";
+    std::string configuration = "release";     // empty in a slice of both configurations, nil in `slice`
+    std::vector<std::string> configurations;   // slice.configurations (build-lua-api.md 3, 3.6); empty: { configuration }
     std::string linkage = "static";  // "dynamic" (build-lua-api.md 3)
     std::optional<int> c_standard;          // the project's (otok-toml.md 5.1); none: the recipe chooses
     std::optional<int> cxx_standard;        // the project's (otok-toml.md 5.1); none: the recipe chooses
@@ -143,6 +154,7 @@ struct build_output
     std::map<std::string, std::filesystem::path> data;                 // files shipped beside the libraries
     std::map<std::string, std::filesystem::path> programs;             // a tool recipe's (recipe-toml.md 3.1)
     std::map<std::string, std::string> interpreters;                   // program → the toolchain its script runs under (docs/PLAN.md decision 70)
+    std::optional<std::filesystem::path> tree;                         // a tree recipe's installation (build-lua-api.md 8)
     std::vector<std::string> warnings;                                  // otok.warn
 };
 

@@ -300,6 +300,8 @@ zlib = "3f5c…"   # 64 hex digits
 
 A library inside dynamic libraries alone (5), copied with its headers only, has ` headers` after its key: when that changes,
 it is copied again.
+A library of a tree (4.13) has ` tree <group>` after its key: when that changes, or a library of the group comes or goes, the
+group is laid out again.
 
 A library whose package key has not changed is not copied again, so the consumer's build sees the same
 files with the same times. The files otok writes beside the libraries on every run (`Acknowledgements.md`,
@@ -307,7 +309,7 @@ files with the same times. The files otok writes beside the libraries on every r
 reason.
 
 Every library's directory has `licenses/` with the recipe's `license-files` (`recipe-toml.md` 3) at
-their paths in the source or the recipe directory. otok writes `<output>/Acknowledgements.md` on every run, for an about screen
+their paths in the source or the recipe directory. Those of a tree are in `<output>/<group>/licenses/<library>/` (4.13). otok writes `<output>/Acknowledgements.md` on every run, for an about screen
 or a notice file: a section per library of the output in name order (`## zlib 1.3.2`, the SPDX
 expression, the texts of its license files). Tool dependencies are not listed: they do not reach the
 product.
@@ -756,6 +758,7 @@ project after its first `project()`, in subdirectories, functions and FetchConte
   directory, where a config search looks first and stops, since the version file refuses nothing, and puts
   `<output>/cmake.d/<package>/module` first in `CMAKE_MODULE_PATH` of the calling scope, whose `Find<package>.cmake`
   finds nothing. The project's or CMake's find module does not run, and no other library of that name is taken.
+- A package of a tree (4.13) is answered from the tree.
 - Any other name is left to CMake's own search (the provider returns without finding it), `Otok` included, so that a
   project calling `find_package(Otok …)` as in 4 and 4.11 keeps working beside the provider.
 - A name that is, without regard to case, a library of the output whose recipe gives no such package is warned of once
@@ -770,6 +773,46 @@ a package not found may take another library of that name.
 The names move the project's linking, not what it deploys: frameworks embedded by `otok_embed_frameworks` (4) and the
 DLLs copied by `otok_copy_runtime_dlls` (4.11) are still the project's calls, or its own means
 (`$<TARGET_RUNTIME_DLLS>` finds the DLLs through the targets).
+
+### 4.13 Trees
+
+A library whose recipe has `consumer = "tree"` (`recipe-toml.md` 3.2), such as Qt, reaches the consumer as the tree its
+own installation made: its CMake packages with their functions, its programs (`moc`, `rcc`, `uic`), its plugins. The
+consumer's CMake finds it through the provider (4.12) with no change to its files:
+
+```cmake
+find_package(Qt6 REQUIRED COMPONENTS Widgets Svg)
+qt_standard_project_setup()
+qt_add_executable(app main.cpp form.ui)
+target_link_libraries(app PRIVATE Qt6::Widgets Qt6::Svg)
+```
+
+**The layout.** The trees of the libraries of one group (`tree-group`, default the library name) are laid over each
+other in `<output>/<group>/<tree>/`, as Qt's modules are installed into the prefix of qtbase: `Otok/Qt/x86_64/` holds
+qtbase and qtsvg. One path in the trees of two libraries is an error when the output is written, unless the files are
+the same. `<tree>` is the architecture, and on `linux` with both configurations `<arch>` holds `release` and
+`<arch>-debug` holds `debug`; on `windows` one tree holds both (`build-lua-api.md` 3.6). The license files of each library
+are in `<output>/<group>/licenses/<library>/`. A tree is relocatable or the
+recipe is wrong: nothing of it names where it was built (`build-lua-api.md` 8). The group's directory is a library's
+directory of the output (4.1, 4.8): no library may have the group's name.
+
+**The provider.** Each package entry of a tree lists its CMake packages in `cmake-packages.txt` (a name and its
+directory in the tree per line: the directories of `<name>Config.cmake` or `<name>-config.cmake` under `lib*/cmake/*/`
+and `share/cmake/*/`). The provider answers a `find_package` of one of them, matched without regard to case, from that
+directory of the tree of the consumer's architecture and configuration (chosen as in 4.11; on `linux` a configuration
+not built is served by the other), as it answers those of `cmake.d/` (4.12): whatever the call says of where to look,
+and so also the calls of the tree's own files (Qt's `Qt6Config.cmake` finds `Qt6Core` and `Qt6CoreTools` that way). The
+`find_package` calls of a tree's files for libraries of products (`find_package(PNG)` of Qt's `Qt6GuiDependencies`)
+are answered from `cmake.d/` as any. One package name in two groups, or in a tree and `cmake.d/`, is an error when the
+output is written.
+
+**Deployment** is the tree's own: Qt's `qt_generate_deploy_app_script` or windeployqt copies the plugins (Qt loads them
+from `plugins/` beside a deployed program, or from its prefix). Its DLLs are imported libraries of its own CMake files, so
+`$<TARGET_RUNTIME_DLLS>`, and `otok_copy_runtime_dlls` (4.11), copy them.
+
+A tree has no `otok::` targets in `otok-config.cmake`, nothing in `otok.props`, `Package.swift` or `cmake.d/`: it is for
+CMake consumers. Its licenses are in `Acknowledgements.md` as every library's. A dynamic tree library holds its static
+dependencies as a dynamic library does (5).
 
 ## 5. Configurations and linkage
 
@@ -826,6 +869,15 @@ Pixman and FreeType). The error names the ways out: `[deps.<library>] linkage = 
 the warning), or `linkage = "static"` for the dynamic libraries holding it, in `[deps.<holder>]` or in a profile's
 `deps.<holder>` (8), which takes libraries of the graph not in `[deps]` for `linkage`; and, when the library is in
 `[deps]` only for its version or flags, leaving it out of `[deps]`.
+
+A library whose recipe says `independent-copies = true` (`recipe-toml.md` 3) is not reported, neither as an error nor
+as a warning: it keeps no global state that changes after it is loaded (zlib, libpng, libjpeg, PCRE2: tables that are
+constant, objects the caller makes and frees), so its copies cannot disturb each other through it, and the libraries
+holding it use its objects inside themselves, as Qt's modules use zlib, each with its copy (Qt's own build links its
+bundled libraries into each module so too). OpenSSL, SQLite (two copies on one database file break each other's POSIX
+locks), libxml2, curl, protobuf, Abseil and ICU are not such libraries. An object handed from one copy to another still
+breaks, as with any library: the recipe of a library that puts objects of such a dependency into its interface asks
+for it dynamic (`recipe-toml.md` 9).
 
 The linkage is not in `otok.lock` (`otok-lock.md`): it follows from the manifest and the recipes. A new revision of a
 recipe that builds the preferred linkage changes the library's: after `otok update` a static OpenSSL inside a dynamic

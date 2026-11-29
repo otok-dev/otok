@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+project(plain C)
+add_library(plain STATIC plain.c)
+install(TARGETS plain ARCHIVE DESTINATION lib)
+install(FILES plain.h DESTINATION include)

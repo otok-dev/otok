@@ -1,0 +1,33 @@
+# A second tree of the group of tree-base, built against it as Qt's modules are built against qtbase (otok-toml.md 4.13).
+[recipe]
+api = 1
+library = "tree-ext"
+name = "tree-ext"
+variant = "all"
+version = "1.0"
+revision = 1
+license = "MIT"
+license-files = ["LICENSE"]
+description = "A tiny C library for otok's tests, laid over tree-base."
+consumer = "tree"
+tree-group = "Trees"
+
+[source]
+url = "https://example.com/tree-ext-1.0.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[platforms]
+supported = ["linux", "windows"]
+build-on = ["linux/gcc", "linux/clang", "windows/msvc", "windows/clang-cl"]
+
+[deps.tree-base]
+version = "= 1.0"
+default-recipe = "apotocki/tree-base"
+
+[deps.plain]
+version = ">= 1"
+default-recipe = "apotocki/plain"
+
+[toolchains]
+cmake = ">= 3.20"
+ninja = ">= 1.10"

@@ -29,7 +29,7 @@ namespace {
 // Bumped when the meaning of a package key changes (cache-key.md 4), and the packager version, bumped
 // when otok changes how it packages.
 constexpr char const* key_format = "1";
-constexpr char const* packager_version = "12";
+constexpr char const* packager_version = "13";
 
 std::string in_quotes(std::string_view s)
 {
@@ -261,6 +261,40 @@ result<void> package_data(std::span<built_slice const> slices, fs::path const& d
 
 }
 
+namespace {
+
+// The name of a slice's tree in a package entry (otok-toml.md 4.13): its architecture, `-debug` after it for a debug slice
+// beside a release one of that architecture; one slice of both configurations (build-lua-api.md 3.6), the debug and the
+// release slice of one key, is one tree.
+std::string tree_name(built_slice const& s, std::span<built_slice const> slices)
+{
+    bool const beside = s.spec.configuration == "debug" && std::ranges::any_of(slices, [&](built_slice const& o) {
+        return o.spec.arch == s.spec.arch && o.spec.configuration != "debug" && o.key != s.key;
+    });
+    return s.spec.arch + (beside ? "-debug" : "");
+}
+
+// The package entry of a tree: each slice's tree as it was built, and its CMake packages (otok-toml.md 4.13).
+result<void> package_trees(std::span<built_slice const> slices, fs::path const& staging)
+{
+    std::vector<tree_cmake_package> packages;
+    std::set<std::string> copied;
+    for (built_slice const& s : slices) {
+        if (!s.output.tree) return fail("the slice " + slice_label(s.spec) + " has no tree");
+        std::string const name = tree_name(s, slices);
+        if (!copied.insert(name).second) continue;  // the slice of both configurations, given as each
+        if (auto ok = copy_tree(*s.output.tree, staging / name); !ok) return fail("cannot copy the tree of " + slice_label(s.spec) + ": " + ok.error().message);
+        auto found = cmake_packages_of_tree(staging / name);
+        if (!found) return std::unexpected{found.error()};
+        packages.insert(packages.end(), found->begin(), found->end());
+    }
+    std::ranges::sort(packages, {}, [](tree_cmake_package const& p) { return std::pair{p.name, p.dir}; });
+    packages.erase(std::unique(packages.begin(), packages.end()), packages.end());
+    return write_file_atomic(staging / cmake_tree_packages_file, write_tree_packages(packages));
+}
+
+}
+
 result<std::vector<packaged>> package_all(resolution const& r, std::size_t configuration, std::span<built_package const> built,
     std::span<build_target* const> targets, cache_store& cache, std::ostream& progress,
     std::function<void(std::string const& library, std::string const& target)> const& packaging)
@@ -335,6 +369,7 @@ result<std::vector<packaged>> package_all(resolution const& r, std::size_t confi
             pk.cmake = bp.cmake;
             if (!mine.slices.empty()) pk.linkage = mine.slices.front().spec.linkage;
             pk.direct = std::ranges::any_of(p->required_by, [](package_requirement const& q) { return q.requester == "otok.toml"; });
+            pk.independent_copies = rec.independent_copies;
             for (auto const& [platform, why] : p->configurations[configuration].linkage_fallback) {
                 if (target->info().find_platform(platform)) {
                     pk.linkage_fallback = why;
@@ -353,7 +388,11 @@ result<std::vector<packaged>> package_all(resolution const& r, std::size_t confi
                 auto made = cache.ensure(pk.entry, "packaging " + label, [&](fs::path const& staging) -> result<void> {
                     fs::create_directories(long_path(staging), ec);
                     if (ec) return fail("cannot create '" + slashed(staging) + "': " + ec.message());
-                    if (auto ok = target->make_package(mine, rec, pk.products, staging); !ok) return fail("packaging " + label + ": " + ok.error().message);
+                    if (rec.tree) {
+                        if (auto ok = package_trees(mine.slices, staging); !ok) return fail("packaging " + label + ": " + ok.error().message);
+                    } else if (auto ok = target->make_package(mine, rec, pk.products, staging); !ok) {
+                        return fail("packaging " + label + ": " + ok.error().message);
+                    }
                     if (auto ok = package_data(mine.slices, staging / "data"); !ok) return fail("packaging " + label + ": " + ok.error().message);
                     // from licenses/ of a slice entry, the same in each (cache.md 7.1); a slice of an earlier otok has none, and
                     // its package's source was fetched for them
@@ -374,9 +413,10 @@ result<std::vector<packaged>> package_all(resolution const& r, std::size_t confi
                         fs::copy_file(long_path(from), long_path(to), fs::copy_options::overwrite_existing, ec);
                         if (ec) return fail("packaging " + label + ": cannot copy the license file '" + file.path + "': " + ec.message());
                     }
-                    // the targets of the CMake packages the build installed, for the patterns of `cmake` (otok-toml.md 4.12)
+                    // the targets of the CMake packages the build installed, for the patterns of `cmake` (otok-toml.md 4.12); a tree's
+                    // are its own (4.13)
                     std::set<std::string> exported;
-                    for (built_slice const& s : mine.slices) {
+                    for (built_slice const& s : rec.tree ? std::span<built_slice const>{} : std::span<built_slice const>{mine.slices}) {
                         auto names = cmake_exported_targets_of(s.entry / "prefix");
                         if (!names) return fail("packaging " + label + ": " + names.error().message);
                         exported.insert(names->begin(), names->end());
@@ -392,6 +432,14 @@ result<std::vector<packaged>> package_all(resolution const& r, std::size_t confi
             if (!mine.slices.empty()) {
                 for (auto const& [name, path] : mine.slices.front().output.libraries) pk.libraries.push_back(name);
             }
+            if (rec.tree) {
+                pk.tree_group = rec.tree_group;
+                for (built_slice const& s : mine.slices) {
+                    std::string name = tree_name(s, mine.slices);
+                    if (std::ranges::find(pk.trees, name) == pk.trees.end()) pk.trees.push_back(std::move(name));
+                }
+                pk.tree_packages = parse_tree_packages(read_file(pk.entry / cmake_tree_packages_file).value_or(""));
+            }
             out.push_back(std::move(pk));
         }
     }
@@ -405,9 +453,8 @@ result<std::map<std::string, std::string>> read_output_state(fs::path const& dir
     if (!fs::exists(long_path(file), ec)) return output_state{};
     auto state = read_state(file);
     if (!state) return fail("the state file of the output '" + slashed(dir) + "' is damaged (" + state.error().message + ")");
-    for (auto& [library, key] : *state) {
-        if (key.ends_with(hidden_state_suffix)) key.resize(key.size() - hidden_state_suffix.size());
-    }
+    // the key alone, without what follows it: ` headers` of a library inside dynamic ones alone, ` tree <group>`
+    for (auto& [library, key] : *state) key.resize(std::min(key.find(' '), key.size()));
     return state;
 }
 
@@ -570,7 +617,8 @@ static_copies check_static_copies(std::span<packaged const* const> packages)
 {
     static_copies out;
     for (packaged const* lib : packages) {
-        if (lib->linkage != "static" || lib->libraries.empty()) continue;
+        // copies that do not disturb each other are not reported (otok-toml.md 5, docs/PLAN.md decision 154)
+        if (lib->linkage != "static" || lib->libraries.empty() || lib->independent_copies) continue;
         std::vector<std::string> inside;  // the dynamic libraries holding a copy
         for (packaged const* p : packages) {
             if (std::ranges::find(p->static_inside, lib->library) != p->static_inside.end()) inside.push_back(p->library);
@@ -630,6 +678,66 @@ std::set<std::string> hidden_packages(std::span<packaged const* const> packages)
     return hidden;
 }
 
+namespace {
+
+// The value of a tree in the state of an output: its key and its group (otok-toml.md 4.13).
+constexpr std::string_view tree_state_marker = " tree ";
+
+// The group a value of the state names; empty: not a tree.
+std::string state_group(std::string const& value)
+{
+    std::size_t const at = value.find(tree_state_marker);
+    return at == std::string::npos ? std::string{} : value.substr(at + tree_state_marker.size());
+}
+
+// Lays the tree `from` over `to` (otok-toml.md 4.13): files and links `to` has already must be the same; `owners` names the
+// library each path came from, for the message.
+result<void> overlay_tree(fs::path const& from, fs::path const& to, std::string const& library, std::string const& group,
+    std::map<std::string, std::string>& owners)
+{
+    std::error_code ec;
+    fs::path const root = long_path(from);
+    fs::create_directories(long_path(to), ec);
+    for (auto it = fs::recursive_directory_iterator{root, ec}; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+        fs::path const relative = it->path().lexically_relative(root);
+        std::string const shown = slashed(relative);
+        fs::path const target = long_path(to / relative);
+        std::error_code fec;
+        bool const link = it->is_symlink(fec);
+        auto const conflict = [&]() -> result<void> {
+            auto const owner = owners.find(shown);
+            return fail("the trees of " + (owner == owners.end() ? std::string{"another library"} : owner->second) + " and " + library
+                + " of the group '" + group + "' both have '" + shown + "', with other contents (otok-toml.md 4.13)");
+        };
+        if (!link && it->is_directory(fec)) {
+            fs::create_directories(target, fec);
+            if (fec) return fail("cannot create '" + slashed(to / relative) + "': " + fec.message());
+            continue;
+        }
+        auto const there = fs::symlink_status(target, fec);
+        if (fs::exists(there)) {
+            if (link != fs::is_symlink(there)) return conflict();
+            if (link) {
+                if (fs::read_symlink(it->path(), fec) != fs::read_symlink(target, fec)) return conflict();
+            } else {
+                auto const a = read_file(it->path());
+                auto const b = read_file(target);
+                if (!a || !b || *a != *b) return conflict();
+            }
+            continue;
+        }
+        fs::create_directories(target.parent_path(), fec);
+        if (link) copy_link(it->path(), target, fec);
+        else fs::copy_file(it->path(), target, fs::copy_options::none, fec);
+        if (fec) return fail("cannot copy '" + shown + "' of " + library + " into the output: " + fec.message());
+        owners.emplace(shown, library);
+    }
+    if (ec) return fail("cannot read '" + slashed(from) + "': " + ec.message());
+    return {};
+}
+
+}
+
 result<output_changes> write_output(fs::path const& dir, build_target const& target, std::span<packaged const> packages,
     std::map<std::string, std::string> const& deployment)
 {
@@ -638,8 +746,22 @@ result<output_changes> write_output(fs::path const& dir, build_target const& tar
     std::error_code ec;
 
     std::map<std::string, packaged const*> current;
+    std::map<std::string, std::vector<packaged const*>> groups;  // the trees of each group, by library (otok-toml.md 4.13)
     for (packaged const& p : packages) {
-        if (p.target == target.info().name) current.emplace(p.library, &p);
+        if (p.target != target.info().name) continue;
+        current.emplace(p.library, &p);
+    }
+    for (auto const& [library, p] : current) {
+        if (!p->tree_group.empty()) groups[p->tree_group].push_back(p);
+    }
+    // a group's directory is no library's
+    for (auto const& [group, members] : groups) {
+        for (auto const& [library, p] : current) {
+            if (p->tree_group.empty() && target.package_output(library) == fs::path{group}) {
+                return fail("the output '" + name + "': the group of trees '" + group + "' of " + members.front()->library + " is the directory of the library "
+                    + library + " (otok-toml.md 4.13)");
+            }
+        }
     }
     // copies of static libraries the project did not choose: nothing is written (otok-toml.md 5)
     std::vector<packaged const*> of_output;
@@ -652,7 +774,10 @@ result<output_changes> write_output(fs::path const& dir, build_target const& tar
     }
     // inside dynamic libraries alone: their headers only (otok-toml.md 5, docs/PLAN.md decision 137)
     std::set<std::string> const hidden = hidden_packages(of_output);
-    auto const recorded = [&](packaged const& p) { return hidden.contains(p.library) ? p.key + std::string{hidden_state_suffix} : p.key; };
+    auto const recorded = [&](packaged const& p) {
+        if (!p.tree_group.empty()) return p.key + std::string{tree_state_marker} + p.tree_group;
+        return hidden.contains(p.library) ? p.key + std::string{hidden_state_suffix} : p.key;
+    };
 
     auto opened = open_output(dir, "output");
     if (!opened) return std::unexpected{opened.error()};
@@ -662,23 +787,32 @@ result<output_changes> write_output(fs::path const& dir, build_target const& tar
     // with its key, and the next run copies again what it did not finish.
     output_changes changes;
     changes.warnings = std::move(copies.warnings);
-    auto const remove = [&](std::string const& library) -> result<void> {
-        fs::path const out = dir / target.package_output(library);
+    auto const remove = [&](fs::path const& relative) -> result<void> {
+        fs::path const out = dir / relative;
         fs::remove_all(long_path(out), ec);
         if (ec) return fail("cannot remove '" + slashed(out) + "': " + ec.message());
         return {};
     };
+    std::set<std::string> stale_groups;  // a tree of theirs left or moved: made again
     for (auto it = state.begin(); it != state.end();) {
-        if (current.contains(it->first)) {
+        auto const now = current.find(it->first);
+        std::string const group = state_group(it->second);
+        if (now != current.end() && group == now->second->tree_group) {
             ++it;
             continue;
         }
-        if (auto ok = remove(it->first); !ok) return std::unexpected{ok.error()};
+        if (!group.empty()) stale_groups.insert(group);
+        else if (auto ok = remove(target.package_output(it->first)); !ok) return std::unexpected{ok.error()};
         it = state.erase(it);
-        ++changes.removed;
+        if (now == current.end()) ++changes.removed;
         if (auto ok = write_state(state_file, state); !ok) return std::unexpected{ok.error()};
     }
+    for (std::string const& group : stale_groups) {
+        if (groups.contains(group)) continue;
+        if (auto ok = remove(group); !ok) return std::unexpected{ok.error()};
+    }
     for (auto const& [library, p] : current) {
+        if (!p->tree_group.empty()) continue;
         fs::path const out = dir / target.package_output(library);
         if (auto it = state.find(library); it != state.end() && it->second == recorded(*p) && fs::is_directory(long_path(out), ec)) {
             ++changes.unchanged;
@@ -687,7 +821,7 @@ result<output_changes> write_output(fs::path const& dir, build_target const& tar
         if (state.erase(library) > 0) {
             if (auto ok = write_state(state_file, state); !ok) return std::unexpected{ok.error()};
         }
-        if (auto ok = remove(library); !ok) return std::unexpected{ok.error()};
+        if (auto ok = remove(target.package_output(library)); !ok) return std::unexpected{ok.error()};
         if (auto ok = copy_tree(p->entry, out); !ok) return fail("cannot copy '" + library + "' into the output: " + ok.error().message);
         fs::remove(long_path(out / "key.txt"), ec);
         if (hidden.contains(library)) {
@@ -700,21 +834,65 @@ result<output_changes> write_output(fs::path const& dir, build_target const& tar
         ++changes.copied;
         if (auto ok = write_state(state_file, state); !ok) return std::unexpected{ok.error()};
     }
+    // the trees of a group laid over each other, all of them again when one changed (otok-toml.md 4.13)
+    for (auto const& [group, members] : groups) {
+        bool const same = !stale_groups.contains(group) && fs::is_directory(long_path(dir / group), ec)
+            && std::ranges::all_of(members, [&](packaged const* p) {
+                   auto const it = state.find(p->library);
+                   return it != state.end() && it->second == recorded(*p);
+               });
+        if (same) {
+            changes.unchanged += members.size();
+            continue;
+        }
+        for (packaged const* p : members) state.erase(p->library);
+        if (auto ok = write_state(state_file, state); !ok) return std::unexpected{ok.error()};
+        if (auto ok = remove(group); !ok) return std::unexpected{ok.error()};
+        std::map<std::string, std::string> owners;
+        for (packaged const* p : members) {
+            for (std::string const& tree : p->trees) {
+                if (auto ok = overlay_tree(p->entry / tree, dir / group / tree, p->library, group, owners); !ok) {
+                    return fail("the output '" + name + "': " + ok.error().message);
+                }
+            }
+            if (fs::is_directory(long_path(p->entry / "licenses"), ec)) {
+                if (auto ok = copy_tree(p->entry / "licenses", dir / group / "licenses" / p->library); !ok) {
+                    return fail("cannot copy the licenses of '" + p->library + "' into the output: " + ok.error().message);
+                }
+            }
+        }
+        for (packaged const* p : members) {
+            state[p->library] = recorded(*p);
+            ++changes.copied;
+        }
+        if (auto ok = write_state(state_file, state); !ok) return std::unexpected{ok.error()};
+    }
     if (auto ok = write_state(state_file, state); !ok) return std::unexpected{ok.error()};
 
     std::vector<output_package> outputs;
     for (auto const& [library, p] : current) {
-        output_package o{library, p->rec, p->libraries, p->products, p->option_defines, {}, target.package_output(library), p->data, p->bundle_data, p->linkage, p->cmake};
+        bool const tree = !p->tree_group.empty();
+        output_package o{library, p->rec, p->libraries, p->products, p->option_defines, {}, tree ? fs::path{p->tree_group} : target.package_output(library),
+            p->data, p->bundle_data, p->linkage, p->cmake};
         o.options = p->options;
         o.platforms = p->platforms;
         o.hidden = hidden.contains(library);
+        fs::path const licenses = tree ? dir / o.dir / "licenses" / library : dir / o.dir / "licenses";
         for (license_entry const& file : p->rec->license_files) {
-            auto text = read_file(dir / o.dir / "licenses" / path_from_utf8(file.path));
+            auto text = read_file(licenses / path_from_utf8(file.path));
             if (!text) return fail("the output '" + name + "': the license file '" + file.path + "' of '" + library + "': " + text.error().message);
             std::erase(*text, '\r');
             o.licenses.push_back({file.path, std::move(*text)});
         }
-        if (auto listed = read_file(dir / o.dir / cmake_targets_file)) {
+        if (tree) {
+            o.tree_group = p->tree_group;
+            for (packaged const* member : groups[p->tree_group]) {
+                for (std::string const& t : member->trees) {
+                    if (std::ranges::find(o.trees, t) == o.trees.end()) o.trees.push_back(t);
+                }
+            }
+            for (tree_cmake_package const& package : p->tree_packages) o.tree_packages.emplace_back(package.name, package.dir);
+        } else if (auto listed = read_file(dir / o.dir / cmake_targets_file)) {
             for (std::size_t at = 0; at < listed->size();) {
                 std::size_t const end = listed->find('\n', at);
                 std::string target_name = listed->substr(at, end == std::string::npos ? std::string::npos : end - at);
@@ -726,10 +904,17 @@ result<output_changes> write_output(fs::path const& dir, build_target const& tar
         }
         outputs.push_back(std::move(o));
     }
+    // the target's consumer files know nothing of trees, which are for CMake alone (otok-toml.md 4.13)
+    std::vector<output_package> of_target;
+    for (output_package const& o : outputs) {
+        if (o.tree_group.empty()) of_target.push_back(o);
+    }
     if (auto ok = write_file_if_changed(dir / "Acknowledgements.md", acknowledgements_markdown(outputs)); !ok) return std::unexpected{ok.error()};
-    if (auto ok = target.finish_output(dir, outputs, deployment, changes.warnings); !ok) return fail("the output '" + name + "': " + ok.error().message);
-    if (auto ok = write_cmake_packages(dir, outputs, changes.warnings); !ok) return fail("the output '" + name + "': " + ok.error().message);
-    changes.problems = target.output_problems(dir, outputs, deployment, changes.warnings);
+    if (auto ok = target.finish_output(dir, of_target, deployment, changes.warnings); !ok) return fail("the output '" + name + "': " + ok.error().message);
+    if (auto ok = write_cmake_packages(dir, outputs, changes.warnings, target.consumer_arch_detect()); !ok) {
+        return fail("the output '" + name + "': " + ok.error().message);
+    }
+    changes.problems = target.output_problems(dir, of_target, deployment, changes.warnings);
     return changes;
 }
 

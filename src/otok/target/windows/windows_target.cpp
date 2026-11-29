@@ -502,6 +502,7 @@ public:
 
     // tool slices on Windows (target_info::host_system)
     std::string tool_arch() const override { return machine_arch; }
+    std::string consumer_arch_detect() const override { return detail::cmake_parts(consumer_package{}).detect; }
 
     result<void> find_compiler(build_environment const& environment) override
     {
@@ -540,6 +541,18 @@ public:
 
     result<toolchain_profile> profile(slice_spec const& slice) override
     {
+        if (slice.both) {
+            // the profiles of the two configurations, the flags they share and those of each (build-lua-api.md 3.6)
+            slice_spec one = slice;
+            one.both = false;
+            one.configuration = "release";
+            auto release = profile(one);
+            if (!release) return release;
+            one.configuration = "debug";
+            auto debug = profile(one);
+            if (!debug) return debug;
+            return detail::both_configurations(std::move(*release), *debug);
+        }
         auto names = slice.platform == "windows" ? detail::names_of(slice.arch) : std::nullopt;
         if (!names) return fail("the Windows target has no slice " + slice_name(slice));
         result<toolchain_profile> p = slice.environment.compiler == "msvc" ? msvc_profile(slice, *names)
@@ -913,6 +926,8 @@ target_info const& info()
         .tool_platform = "windows",
         .linkages = {"static", "dynamic"},
         .many_configurations = true,
+        .trees = true,
+        .both_configurations = true,
         .choices = {},
         .packages_dir = "",  // the output directory itself: <output>/<library> (otok-toml.md 4.8)
         .read_recipe_table = {},
@@ -1035,6 +1050,35 @@ std::vector<std::string> detail::compiler_rt_helpers(std::string_view undefined)
         if (helpers.contains(line)) found.emplace(line);
     }
     return {found.begin(), found.end()};
+}
+
+toolchain_profile detail::both_configurations(toolchain_profile release, toolchain_profile const& debug)
+{
+    // shared: the release flags debug has too, in their order; each configuration's own the others
+    auto const split = [](std::vector<std::string>& shared, std::vector<std::string> const& other, std::vector<std::string>& mine,
+                           std::vector<std::string>& theirs) {
+        std::vector<std::string> const all = shared;
+        shared.clear();
+        for (std::string const& f : all) {
+            if (std::ranges::find(other, f) != other.end()) shared.push_back(f);
+            else mine.push_back(f);
+        }
+        for (std::string const& f : other) {
+            if (std::ranges::find(all, f) == all.end()) theirs.push_back(f);
+        }
+    };
+    slice_toolchain& t = release.toolchain;
+    slice_toolchain::configuration_flags r, d;
+    split(t.cflags, debug.toolchain.cflags, r.cflags, d.cflags);
+    split(t.cxxflags, debug.toolchain.cxxflags, r.cxxflags, d.cxxflags);
+    split(t.ldflags, debug.toolchain.ldflags, r.ldflags, d.ldflags);
+    t.configurations = {{"release", std::move(r)}, {"debug", std::move(d)}};
+    // the CRT of each configuration, as CMake's default names it
+    std::string const runtime = "set(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreadedDLL\")\n";
+    if (std::size_t const at = release.cmake_toolchain.find(runtime); at != std::string::npos) {
+        release.cmake_toolchain.replace(at, runtime.size(), "set(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreaded$<$<CONFIG:Debug>:Debug>DLL\")\n");
+    }
+    return release;
 }
 
 std::string detail::cmake_toolchain(cmake_inputs const& in)

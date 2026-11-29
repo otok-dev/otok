@@ -1,0 +1,6 @@
+include(CMakeFindDependencyMacro)
+if(NOT TARGET Plain::Plain)
+  find_dependency(Plain)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/TreeBaseTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/TreeBaseMacros.cmake")

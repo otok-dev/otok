@@ -79,6 +79,7 @@ The project of `tests/data/projects/tiny` with an Apple target and a profile, be
         {
           "target": "apple",
           "dir": "/work/app/Otok/Packages/tiny-a",
+          "tree": null,
           "linkage": "static",
           "linkage-fallback": null,
           "hidden": false,
@@ -113,6 +114,7 @@ The project of `tests/data/projects/tiny` with an Apple target and a profile, be
         {
           "target": "apple",
           "dir": "/work/app/Otok/Packages/tiny-b",
+          "tree": null,
           "linkage": "static",
           "linkage-fallback": null,
           "hidden": false,
@@ -190,7 +192,8 @@ and what the resolution adds:
 | Key | Type | Meaning |
 |---|---|---|
 | `target` | string | The target. |
-| `dir` | path | Where the target puts the library in its output: `<output>/<library>` for `android`, `windows` and `linux`, `<output>/Packages/<library>` for Apple (`otok-toml.md` 4, 4.1). |
+| `dir` | path | Where the target puts the library in its output: `<output>/<library>` for `android`, `windows` and `linux`, `<output>/Packages/<library>` for Apple (`otok-toml.md` 4, 4.1); `<output>/<group>` for a tree (`otok-toml.md` 4.13). |
+| `tree` | object or null | A library delivered as its tree (`recipe-toml.md` 3.2, `otok-toml.md` 4.13): `group`, its `tree-group`, and `trees`, the trees of the group it is in as the project builds them (`x86_64`; `x86_64-debug` beside it on a target building each configuration in a slice of its own, `build-lua-api.md` 3.6); `null` for a library of products. Its `products` are empty. |
 | `linkage` | string | How the library is built there (`otok-toml.md` 5). |
 | `linkage-fallback` | string or null | Why `linkage` is not the one the target table prefers (`otok-toml.md` 5), as `otok install` notes it (`"its recipe builds no dynamic library for 'apple'"`); `null` when it is that one or chosen for the library. |
 | `hidden` | boolean | Whether the library exists for the consumer only inside dynamic libraries (`otok-toml.md` 5): static, not in `[deps]`, its code held by no product of a library existing for the consumer. Its headers and licenses are in the output, nothing else of it: no libraries, products or CMake package. Decided from the resolution, as `otok install` will write the output. |

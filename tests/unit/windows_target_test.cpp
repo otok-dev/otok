@@ -139,6 +139,25 @@ TEST(windows_target, reads_versions)
     EXPECT_EQ(sdk_version(dir.path() / "include"), "10.0.26100");
 }
 
+// build-lua-api.md 3.6: the slice of both configurations, the flags they share and those of each, the CRT of each
+TEST(windows_target, merges_the_profiles_of_both_configurations)
+{
+    toolchain_profile release, debug;
+    release.toolchain.cflags = {"--target=x", "/Brepro", "/O2", "/DNDEBUG", "/MD"};
+    debug.toolchain.cflags = {"--target=x", "/Brepro", "/Od", "/Z7", "/MDd"};
+    release.toolchain.cxxflags = {"/O2", "/MD", "-Wno-register"};
+    debug.toolchain.cxxflags = {"/Od", "/MDd", "-Wno-register"};
+    release.cmake_toolchain = "a\nset(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreadedDLL\")\nb\n";
+    debug.cmake_toolchain = "a\nset(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreadedDebugDLL\")\nb\n";
+    toolchain_profile const both = target::windows::detail::both_configurations(release, debug);
+    EXPECT_EQ(both.toolchain.cflags, (std::vector<std::string>{"--target=x", "/Brepro"}));
+    EXPECT_EQ(both.toolchain.cxxflags, (std::vector<std::string>{"-Wno-register"}));
+    EXPECT_EQ(both.toolchain.configurations.at("release").cflags, (std::vector<std::string>{"/O2", "/DNDEBUG", "/MD"}));
+    EXPECT_EQ(both.toolchain.configurations.at("debug").cflags, (std::vector<std::string>{"/Od", "/Z7", "/MDd"}));
+    EXPECT_EQ(both.toolchain.configurations.at("debug").cxxflags, (std::vector<std::string>{"/Od", "/MDd"}));
+    EXPECT_EQ(both.cmake_toolchain, "a\nset(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreaded$<$<CONFIG:Debug>:Debug>DLL\")\nb\n");
+}
+
 TEST(windows_target, writes_the_cmake_toolchain_file)
 {
     EXPECT_EQ(cmake_toolchain({"arm64", "aarch64-pc-windows-msvc", "ARM64", "/l/clang-cl", "/l/lld-link", "/l/llvm-lib", "/l/llvm-rc", "/l/llvm-mt", true}),

@@ -91,6 +91,10 @@ consumer_cmake_parts cmake_parts(consumer_package const& package);
 std::string msbuild_props(consumer_package const& package);
 std::string msbuild_targets(consumer_package const& package);
 
+// The profile of a slice of both configurations (build-lua-api.md 3.6) from those of its release and debug slices: the flags
+// both have, what each adds in `toolchain.configurations`, the CRT of each configuration in the CMake toolchain.
+toolchain_profile both_configurations(toolchain_profile release, toolchain_profile const& debug);
+
 }
 
 }

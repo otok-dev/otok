@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.20)
+project(tree_ext C)
+set(CMAKE_DEBUG_POSTFIX d)
+# plain as tree-base's package names it, from the prefixes of the build
+find_library(PLAIN_LIBRARY NAMES plain REQUIRED)
+find_path(PLAIN_INCLUDE_DIR plain.h REQUIRED)
+add_library(Plain::Plain STATIC IMPORTED)
+set_target_properties(Plain::Plain PROPERTIES IMPORTED_LOCATION "${PLAIN_LIBRARY}" INTERFACE_INCLUDE_DIRECTORIES "${PLAIN_INCLUDE_DIR}")
+find_package(TreeBase REQUIRED CONFIG)
+
+add_library(treeext STATIC tree_ext.c)
+target_include_directories(treeext PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}> $<INSTALL_INTERFACE:include>)
+target_link_libraries(treeext PUBLIC TreeBase::treebase)
+install(TARGETS treeext EXPORT TreeExtTargets ARCHIVE DESTINATION lib)
+install(FILES tree_ext.h DESTINATION include)
+install(EXPORT TreeExtTargets NAMESPACE TreeExt:: DESTINATION lib/cmake/TreeExt)
+install(FILES cmake/TreeExtConfig.cmake DESTINATION lib/cmake/TreeExt)

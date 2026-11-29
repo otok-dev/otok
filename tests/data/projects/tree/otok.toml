@@ -1,0 +1,19 @@
+# Libraries delivered as their own installed trees (recipe-toml.md 3.2, otok-toml.md 4.13): two trees of one group, the
+# one built against the other, over a library of products that the trees' CMake packages find through the provider.
+[otok]
+format = 1
+
+[linux]
+build-on = ["linux/gcc"]
+
+[deps.tree-ext]
+recipe = { path = "recipes/tree-ext" }
+source = { path = "vendor/tree-ext" }
+
+[deps.tree-base]
+recipe = { path = "recipes/tree-base" }
+source = { path = "vendor/tree-base" }
+
+[deps.plain]
+recipe = { path = "recipes/plain" }
+source = { path = "vendor/plain" }

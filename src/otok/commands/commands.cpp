@@ -1130,6 +1130,16 @@ enum class cache_action
     push
 };
 
+// The machine's pkg-config and os-release, for the modules of recipes' [system] (recipe-toml.md 3.3): the context's, else
+// the machine's own, its pkg-config with the pkg-config variables of otok's environment.
+void set_system(build_settings& settings, command_context const& ctx)
+{
+    pkg_config_runner run = ctx.system_pkg_config;
+    if (!run) run = machine_pkg_config([&ctx](std::string const& name) { return ctx.env(name); });
+    settings.system = std::make_shared<system_pkg_config>(std::move(run));
+    settings.os_release = ctx.os_release ? *ctx.os_release : read_os_release();
+}
+
 // The stores of the shared build cache a build of this command asks (cache.md 12.2): none offline or with --no-build-cache;
 // a nested build (otok publish's) has those its command opened, or none. A store that cannot be opened is a warning.
 std::vector<build_cache_use> open_build_caches(parsed_command const& cmd, machine_config const& config, command_context& ctx,
@@ -1197,6 +1207,7 @@ bool cache_command(parsed_command const& cmd, project& p, lock_file const& lock,
     std::vector<build_cache_use> stores = open_build_caches(cmd, p.config, ctx, named);
     build_settings settings;
     settings.toolchains = std::move(toolchains);
+    set_system(settings, ctx);
     settings.tool_roots = ctx.tool_roots;
     settings.configuration = p.configuration;
     settings.jobs = p.config.jobs;
@@ -1333,6 +1344,7 @@ bool build_project(parsed_command const& cmd, project& p, lock_file const& lock,
     }
     build_settings settings;
     settings.toolchains = std::move(toolchains);
+    set_system(settings, ctx);
     settings.tool_roots = ctx.tool_roots;
     settings.configuration = p.configuration;
     settings.jobs = p.config.jobs;
@@ -1952,7 +1964,30 @@ int metadata(parsed_command const& cmd, command_context& ctx)
             if (tool || !info || ts.target != pkg.target || pc.platforms.empty()) continue;
             nlohmann::json o;
             o["target"] = ts.target;
-            o["dir"] = absolute_path(ctx.project_dir / path_from_utf8(ts.output) / package_output_of(*info, pkg.library));
+            // a tree is in the directory of its group (otok-toml.md 4.13)
+            o["dir"] = absolute_path(ctx.project_dir / path_from_utf8(ts.output) / (rec.tree ? path_from_utf8(rec.tree_group) : package_output_of(*info, pkg.library)));
+            o["tree"] = nlohmann::json(nullptr);
+            if (rec.tree) {
+                // its trees: `<arch>`, and `<arch>-debug` beside it where the configurations are not built in one slice
+                // (build-lua-api.md 3.6)
+                nlohmann::json trees = nlohmann::json::array();
+                for (nlohmann::json const& t : doc["targets"]) {
+                    if (t["name"] != ts.target) continue;
+                    std::vector<std::string> const configurations = t["configurations"].get<std::vector<std::string>>();
+                    bool const debug = std::ranges::find(configurations, std::string{"debug"}) != configurations.end();
+                    bool const release = std::ranges::find(configurations, std::string{"release"}) != configurations.end();
+                    for (std::string const& platform : pc.platforms) {
+                        if (!info->find_platform(platform) || !t["architectures"].contains(platform)) continue;
+                        for (std::string const& arch : t["architectures"][platform].get<std::vector<std::string>>()) {
+                            for (std::string name : {arch, arch + "-debug"}) {
+                                bool const wanted = name == arch ? release || !debug || info->both_configurations : debug && release && !info->both_configurations;
+                                if (wanted && std::find(trees.begin(), trees.end(), nlohmann::json(name)) == trees.end()) trees.push_back(std::move(name));
+                            }
+                        }
+                    }
+                }
+                o["tree"] = {{"group", rec.tree_group}, {"trees", std::move(trees)}};
+            }
             // the resolution's, which counts the dependents' requests (otok-toml.md 5), on a platform of this target
             std::string linkage = linkage_of(p->m, pr, pkg.library, *info);
             nlohmann::json fallback(nullptr);

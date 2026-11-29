@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include "otok/builder/cmake_packages.hpp"
 #include "otok/builder/target.hpp"
 #include "otok/cache/store.hpp"
 #include "otok/core/error.hpp"
@@ -44,10 +45,16 @@ struct packaged
     merged_options options{};               // its options, merged (recipe-toml.md 8.1)
     std::vector<std::string> platforms{};    // of the target, those it is built for (otok-toml.md 6)
     // the copies of static libraries (otok-toml.md 5, docs/PLAN.md decision 136): the project names it in [deps]; why it is
-    // static where the target table prefers dynamic ("" when it is not); a dynamic library: the static libraries inside it
+    // static where the target table prefers dynamic ("" when it is not); a dynamic library: the static libraries inside it;
+    // copies of it not reported (`independent-copies` of its recipe, docs/PLAN.md decision 154)
     bool direct = false;
+    bool independent_copies = false;
     std::string linkage_fallback{};
     std::vector<std::string> static_inside{};
+    // a tree (recipe-toml.md 3.2): its group, the trees of its entry (`x86_64`, `x86_64-debug`) and its CMake packages
+    std::string tree_group{};
+    std::vector<std::string> trees{};
+    std::vector<tree_cmake_package> tree_packages{};
 };
 
 // The static libraries whose code the consumer of an output gets twice or more (otok-toml.md 5): inside dynamic libraries,

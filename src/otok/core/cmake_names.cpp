@@ -53,9 +53,10 @@ std::optional<std::vector<std::string>> products_of(toml_table& t, std::string c
     return products;
 }
 
-// The alternatives of the one group of braces of a target key (`ZLIB::{ZLIB,ZLIBSTATIC}`, recipe-toml.md 11.4) as names;
-// nothing, with `why`, when the braces break the rules.
-std::optional<std::vector<std::string>> brace_alternatives(std::string_view key, std::string& why)
+// The alternatives of the one group of braces of a key (`ZLIB::{ZLIB,ZLIBSTATIC}` of a target, `{core,calib}` of a
+// component, recipe-toml.md 11.4) as names; nothing, with `why`, when the braces break the rules. `namespaced` keys
+// (targets) keep their braces after the last '::'; the others have no namespace.
+std::optional<std::vector<std::string>> brace_alternatives(std::string_view key, bool namespaced, std::string& why)
 {
     std::size_t const open = key.find('{');
     std::size_t const close = key.find('}');
@@ -65,7 +66,7 @@ std::optional<std::vector<std::string>> brace_alternatives(std::string_view key,
         return std::nullopt;
     }
     std::size_t const last = key.rfind("::");
-    if (last == std::string_view::npos || open < last + 2) {
+    if (namespaced && (last == std::string_view::npos || open < last + 2)) {
         why = "has braces in its namespace: they go in its last part, after the last '::'";
         return std::nullopt;
     }
@@ -109,7 +110,7 @@ std::vector<cmake_name> target_keys(toml_table& t, std::string const& key, bool&
     }
     if (key.find_first_of("{}") != std::string::npos) {
         std::string why;
-        auto names = brace_alternatives(key, why);
+        auto names = brace_alternatives(key, true, why);
         if (!names) {
             t.error(t.position(key), t.describe(key) + " " + why);
             ok = false;
@@ -134,6 +135,33 @@ std::vector<cmake_name> target_keys(toml_table& t, std::string const& key, bool&
     return {cmake_name{key, {}}};
 }
 
+// The components a key of `components` names: itself, or the alternatives of its braces (`"{core,calib}"`, recipe-toml.md 11.4).
+std::vector<cmake_name> component_keys(toml_table& t, std::string const& key, bool& ok)
+{
+    std::vector<std::string> names{key};
+    if (key.find_first_of("{}") != std::string::npos) {
+        std::string why;
+        auto alternatives = brace_alternatives(key, false, why);
+        if (!alternatives) {
+            t.error(t.position(key), t.describe(key) + " " + why);
+            ok = false;
+            return {};
+        }
+        names = std::move(*alternatives);
+    }
+    std::vector<cmake_name> out;
+    for (std::string const& name : names) {
+        if (!is_cmake_package_name(name)) {
+            std::string const which = name == key ? "" : " names '" + name + "', which";
+            t.error(t.position(key), t.describe(key) + which + " is not a valid component name ([A-Za-z0-9_.+-]{1,64})");
+            ok = false;
+            return {};
+        }
+        out.push_back(cmake_name{name, {}});
+    }
+    return out;
+}
+
 // `targets`, `components`, `variables` of a package: names → products.
 std::vector<cmake_name> names_of(toml_table& package, std::string_view key, bool& ok)
 {
@@ -147,9 +175,8 @@ std::vector<cmake_name> names_of(toml_table& package, std::string_view key, bool
         std::vector<cmake_name> named{cmake_name{name, {}}};
         if (key == "targets") {
             named = target_keys(*t, name, ok);
-        } else if (key == "components" && !is_cmake_package_name(name)) {
-            t->error(t->position(name), t->describe(name) + " is not a valid component name ([A-Za-z0-9_.+-]{1,64})");
-            ok = false;
+        } else if (key == "components") {
+            named = component_keys(*t, name, ok);
         } else if (key == "variables" && !is_cmake_variable_name(name)) {
             t->error(t->position(name), t->describe(name) + " is not a valid variable name ([A-Za-z_][A-Za-z0-9_]*)");
             ok = false;
@@ -178,7 +205,7 @@ std::vector<cmake_name> names_of(toml_table& package, std::string_view key, bool
         }
         for (cmake_name& n : named) {
             if (std::ranges::find(names, n.name, &cmake_name::name) != names.end()) {
-                t->error(t->position(name), "the target '" + n.name + "' is named twice in " + t->path());
+                t->error(t->position(name), std::string{key == "targets" ? "the target '" : "the component '"} + n.name + "' is named twice in " + t->path());
                 ok = false;
                 continue;
             }

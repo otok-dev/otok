@@ -229,11 +229,20 @@ std::string module_text(output_package const& o, cmake_package_spec const& spec)
         + " is taken.\n\nset(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)\n";
 }
 
-std::string provider_text(std::vector<package_view> const& views, std::span<output_package const> packages)
+// A package of a tree (otok-toml.md 4.13): its name, its group and its directory in the trees.
+struct tree_view
+{
+    std::string name;
+    std::string group;
+    std::string dir;
+};
+
+std::string provider_text(std::vector<package_view> const& views, std::span<output_package const> packages, std::map<std::string, tree_view> const& trees,
+    std::string const& arch_detect)
 {
     std::string text = std::string{generated}
         + "# A dependency provider answering find_package with the CMake packages of this output, for CMake 3.28 or later\n"
-          "# (otok-toml.md 4.12):\n"
+          "# (otok-toml.md 4.12, 4.13):\n"
           "#   cmake -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=<this file> …\n\n"
           "if(CMAKE_VERSION VERSION_LESS 3.28)\n"
           "  message(FATAL_ERROR \"otok: the libraries of ${CMAKE_CURRENT_LIST_DIR} need CMake 3.28 or later\")\n"
@@ -243,9 +252,22 @@ std::string provider_text(std::vector<package_view> const& views, std::span<outp
     for (package_view const& v : views) {
         text += "set_property(GLOBAL PROPERTY _otok_provider_package_" + cmake_lower(v.spec->name) + " " + cmake_quoted(v.spec->name) + ")\n";
     }
+    if (!trees.empty()) {
+        text += "# the packages of trees, by their names in lower case: the name, the group, the directory in its trees\n";
+        std::map<std::string, std::vector<std::string>> group_trees;
+        for (auto const& [lower, t] : trees) {
+            text += "set_property(GLOBAL PROPERTY _otok_provider_tree_" + lower + " " + cmake_quoted(t.name) + " " + cmake_quoted(t.group) + " "
+                + cmake_quoted(t.dir) + ")\n";
+        }
+        for (output_package const& p : packages) {
+            if (!p.tree_group.empty()) group_trees.try_emplace(p.tree_group, p.trees);
+        }
+        text += "# the trees of each group\n";
+        for (auto const& [group, names] : group_trees) text += "set_property(GLOBAL PROPERTY _otok_provider_trees_" + group + quoted_list(names) + ")\n";
+    }
     text += "# the libraries, for the names they give no package of\n";
     for (output_package const& p : packages) {
-        if (!p.hidden) text += "set_property(GLOBAL PROPERTY _otok_provider_library_" + p.library + " " + cmake_quoted(p.library) + ")\n";
+        if (!p.hidden && p.tree_group.empty()) text += "set_property(GLOBAL PROPERTY _otok_provider_library_" + p.library + " " + cmake_quoted(p.library) + ")\n";
     }
     // inside dynamic libraries alone, which the project does not get (otok-toml.md 5): by their names and those of their
     // packages
@@ -260,33 +282,88 @@ std::string provider_text(std::vector<package_view> const& views, std::span<outp
     }
     text +=
         "\n"
+        "# the call's version, components and manner kept; where it looks dropped\n"
+        "function(_otok_provider_args out)\n"
+        "  set(args \"\")\n"
+        "  set(keep ON)\n"
+        "  foreach(arg IN ITEMS ${ARGN})\n"
+        "    if(arg MATCHES \"^(EXACT|QUIET|REQUIRED|GLOBAL|NO_POLICY_SCOPE|COMPONENTS|OPTIONAL_COMPONENTS)$\")\n"
+        "      set(keep ON)\n"
+        "      list(APPEND args \"${arg}\")\n"
+        "    elseif(arg MATCHES \"^(MODULE|CONFIG|NO_MODULE|BYPASS_PROVIDER|CMAKE_FIND_ROOT_PATH_BOTH|ONLY_CMAKE_FIND_ROOT_PATH|NO_[A-Z_]+)$\")\n"
+        "      set(keep ON)\n"
+        "    elseif(arg MATCHES \"^(NAMES|CONFIGS|HINTS|PATHS|PATH_SUFFIXES|REGISTRY_VIEW)$\")\n"
+        "      set(keep OFF)\n"
+        "    elseif(keep)\n"
+        "      list(APPEND args \"${arg}\")\n"
+        "    endif()\n"
+        "  endforeach()\n"
+        "  set(${out} \"${args}\" PARENT_SCOPE)\n"
+        "endfunction()\n";
+    if (!trees.empty()) {
+        text +=
+            "\n"
+            "# The tree of a group for the architecture and the configuration this project builds (otok-toml.md 4.13): `<arch>`,\n"
+            "# or `<arch>-debug` beside it for a debug build; one configuration built serves the other.\n"
+            "function(_otok_provider_tree_of group out)\n"
+            "  get_property(_otok_dir GLOBAL PROPERTY _otok_provider_dir)\n"
+            "  get_property(_otok_arch GLOBAL PROPERTY _otok_provider_arch)\n"
+            "  if(NOT _otok_arch)\n"
+            + arch_detect
+            + "    set_property(GLOBAL PROPERTY _otok_provider_arch \"${_otok_arch}\")\n"
+              "  endif()\n"
+              "  get_property(trees GLOBAL PROPERTY _otok_provider_trees_${group})\n"
+              "  string(TOUPPER \"${CMAKE_BUILD_TYPE}\" build_type)\n"
+              "  if(build_type STREQUAL \"DEBUG\" AND \"${_otok_arch}-debug\" IN_LIST trees)\n"
+              "    set(tree \"${_otok_arch}-debug\")\n"
+              "  elseif(\"${_otok_arch}\" IN_LIST trees)\n"
+              "    set(tree \"${_otok_arch}\")\n"
+              "  elseif(\"${_otok_arch}-debug\" IN_LIST trees)\n"
+              "    set(tree \"${_otok_arch}-debug\")\n"
+              "  else()\n"
+              "    list(JOIN trees \", \" trees)\n"
+              "    message(FATAL_ERROR \"otok: ${_otok_dir}/${group} has no tree for the architecture '${_otok_arch}' (it has ${trees}); add it to \"\n"
+              "      \"'architectures' of the target table in otok.toml\")\n"
+              "  endif()\n"
+              "  set(${out} \"${tree}\" PARENT_SCOPE)\n"
+              "endfunction()\n";
+    }
+    text +=
+        "\n"
+        "# Nested calls, of the packages' own files, come here too: what a branch reads after its find_package may be another\n"
+        "# call's, so it reads nothing.\n"
         "macro(_otok_provide_package _otok_provider_method _otok_provider_name)\n"
         "  string(TOLOWER \"${_otok_provider_name}\" _otok_provider_lower)\n"
         "  get_property(_otok_provider_package GLOBAL PROPERTY _otok_provider_package_${_otok_provider_lower})\n"
-        "  if(_otok_provider_package)\n"
-        "    get_property(_otok_provider_root GLOBAL PROPERTY _otok_provider_dir)\n"
+        "  get_property(_otok_provider_tree GLOBAL PROPERTY _otok_provider_tree_${_otok_provider_lower})\n"
+        "  get_property(_otok_provider_root GLOBAL PROPERTY _otok_provider_dir)\n"
+        "  if(_otok_provider_tree)\n"
+        "    # a package of a tree, from the tree of this build (otok-toml.md 4.13)\n"
+        "    list(GET _otok_provider_tree 0 _otok_provider_package)\n"
+        "    list(GET _otok_provider_tree 1 _otok_provider_group)\n"
+        "    list(GET _otok_provider_tree 2 _otok_provider_in)\n"
+        "    _otok_provider_tree_of(\"${_otok_provider_group}\" _otok_provider_chosen)\n"
+        "    set(_otok_provider_where \"${_otok_provider_root}/${_otok_provider_group}/${_otok_provider_chosen}/${_otok_provider_in}\")\n"
+        "    _otok_provider_args(_otok_provider_args ${ARGN})\n"
+        "    set(${_otok_provider_name}_DIR \"${_otok_provider_where}\" CACHE PATH \"The CMake package of a tree of otok (otok-toml.md 4.13)\" FORCE)\n"
+        "    find_package(${_otok_provider_name} ${_otok_provider_args} CONFIG NAMES ${_otok_provider_package}\n"
+        "      PATHS \"${_otok_provider_where}\" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH BYPASS_PROVIDER)\n"
+        "  elseif(_otok_provider_package)\n"
         "    set(_otok_provider_where \"${_otok_provider_root}/" + std::string{cmake_packages_dir} + "/${_otok_provider_package}\")\n"
-        "    # the call's version, components and manner kept; where it looks dropped\n"
-        "    set(_otok_provider_args \"\")\n"
-        "    set(_otok_provider_keep ON)\n"
-        "    foreach(_otok_provider_arg IN ITEMS ${ARGN})\n"
-        "      if(_otok_provider_arg MATCHES \"^(EXACT|QUIET|REQUIRED|GLOBAL|NO_POLICY_SCOPE|COMPONENTS|OPTIONAL_COMPONENTS)$\")\n"
-        "        set(_otok_provider_keep ON)\n"
-        "        list(APPEND _otok_provider_args \"${_otok_provider_arg}\")\n"
-        "      elseif(_otok_provider_arg MATCHES \"^(MODULE|CONFIG|NO_MODULE|BYPASS_PROVIDER|CMAKE_FIND_ROOT_PATH_BOTH|ONLY_CMAKE_FIND_ROOT_PATH|NO_[A-Z_]+)$\")\n"
-        "        set(_otok_provider_keep ON)\n"
-        "      elseif(_otok_provider_arg MATCHES \"^(NAMES|CONFIGS|HINTS|PATHS|PATH_SUFFIXES|REGISTRY_VIEW)$\")\n"
-        "        set(_otok_provider_keep OFF)\n"
-        "      elseif(_otok_provider_keep)\n"
-        "        list(APPEND _otok_provider_args \"${_otok_provider_arg}\")\n"
-        "      endif()\n"
-        "    endforeach()\n"
+        "    _otok_provider_args(_otok_provider_args ${ARGN})\n"
         "    # CMake's own search after a package not found looks here first too\n"
         "    set(${_otok_provider_name}_DIR \"${_otok_provider_where}\" CACHE PATH \"The CMake package of otok (otok-toml.md 4.12)\" FORCE)\n"
         "    find_package(${_otok_provider_name} ${_otok_provider_args} CONFIG NAMES ${_otok_provider_package}\n"
         "      PATHS \"${_otok_provider_where}\" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH BYPASS_PROVIDER)\n"
-        "    if(NOT ${_otok_provider_name}_FOUND AND NOT \"${_otok_provider_where}/module\" IN_LIST CMAKE_MODULE_PATH)\n"
-        "      list(PREPEND CMAKE_MODULE_PATH \"${_otok_provider_where}/module\")\n"
+        "    if(NOT ${_otok_provider_name}_FOUND)\n"
+        "      # where it was, again: a nested call may have changed the variables\n"
+        "      string(TOLOWER \"${_otok_provider_name}\" _otok_provider_lower)\n"
+        "      get_property(_otok_provider_package GLOBAL PROPERTY _otok_provider_package_${_otok_provider_lower})\n"
+        "      get_property(_otok_provider_root GLOBAL PROPERTY _otok_provider_dir)\n"
+        "      set(_otok_provider_where \"${_otok_provider_root}/" + std::string{cmake_packages_dir} + "/${_otok_provider_package}\")\n"
+        "      if(NOT \"${_otok_provider_where}/module\" IN_LIST CMAKE_MODULE_PATH)\n"
+        "        list(PREPEND CMAKE_MODULE_PATH \"${_otok_provider_where}/module\")\n"
+        "      endif()\n"
         "    endif()\n"
         "  else()\n"
         "    get_property(_otok_provider_library GLOBAL PROPERTY _otok_provider_library_${_otok_provider_lower})\n"
@@ -294,13 +371,11 @@ std::string provider_text(std::vector<package_view> const& views, std::span<outp
         "    get_property(_otok_provider_warned GLOBAL PROPERTY _otok_provider_warned_${_otok_provider_lower})\n"
         "    if(_otok_provider_hidden AND NOT _otok_provider_warned)\n"
         "      set_property(GLOBAL PROPERTY _otok_provider_warned_${_otok_provider_lower} ON)\n"
-        "      get_property(_otok_provider_root GLOBAL PROPERTY _otok_provider_dir)\n"
         "      message(WARNING \"otok: find_package(${_otok_provider_name}) is left to CMake's own search: the \"\n"
         "        \"${_otok_provider_hidden} of ${_otok_provider_root} is inside its dynamic libraries alone, not given to this \"\n"
         "        \"project; name it in [deps] of otok.toml to use it (otok-toml.md 5)\")\n"
         "    elseif(_otok_provider_library AND NOT _otok_provider_warned)\n"
         "      set_property(GLOBAL PROPERTY _otok_provider_warned_${_otok_provider_lower} ON)\n"
-        "      get_property(_otok_provider_root GLOBAL PROPERTY _otok_provider_dir)\n"
         "      message(WARNING \"otok: find_package(${_otok_provider_name}) is left to CMake's own search, which may find another \"\n"
         "        \"${_otok_provider_library} than the one of ${_otok_provider_root}: its recipe gives no CMake package of that name; \"\n"
         "        \"name it with 'cmake' in [deps.${_otok_provider_library}] of otok.toml (otok-toml.md 4.12)\")\n"
@@ -308,11 +383,13 @@ std::string provider_text(std::vector<package_view> const& views, std::span<outp
         "  endif()\n"
         "  unset(_otok_provider_lower)\n"
         "  unset(_otok_provider_package)\n"
+        "  unset(_otok_provider_tree)\n"
+        "  unset(_otok_provider_group)\n"
+        "  unset(_otok_provider_in)\n"
+        "  unset(_otok_provider_chosen)\n"
         "  unset(_otok_provider_root)\n"
         "  unset(_otok_provider_where)\n"
         "  unset(_otok_provider_args)\n"
-        "  unset(_otok_provider_keep)\n"
-        "  unset(_otok_provider_arg)\n"
         "  unset(_otok_provider_library)\n"
         "  unset(_otok_provider_hidden)\n"
         "  unset(_otok_provider_warned)\n"
@@ -377,6 +454,57 @@ result<std::vector<std::string>> cmake_exported_targets_of(std::filesystem::path
     return std::vector<std::string>{names.begin(), names.end()};
 }
 
+result<std::vector<tree_cmake_package>> cmake_packages_of_tree(std::filesystem::path const& tree)
+{
+    namespace fs = std::filesystem;
+    std::vector<tree_cmake_package> out;
+    std::error_code ec;
+    for (auto const& top : fs::directory_iterator{long_path(tree), ec}) {
+        std::string const first = path_to_utf8(top.path().filename());
+        if (!top.is_directory() || !(first.starts_with("lib") || first == "share")) continue;
+        fs::path const cmake = top.path() / "cmake";
+        std::error_code none;
+        if (!fs::is_directory(cmake, none)) continue;  // not there: nothing to read
+        for (auto const& package : fs::directory_iterator{cmake, ec}) {
+            if (!package.is_directory()) continue;
+            for (auto const& file : fs::directory_iterator{package.path(), ec}) {
+                std::string const name = path_to_utf8(file.path().filename());
+                std::string found;
+                if (name.ends_with("Config.cmake") && name.size() > 12) found = name.substr(0, name.size() - 12);
+                else if (name.ends_with("-config.cmake") && name.size() > 13) found = name.substr(0, name.size() - 13);
+                if (found.empty() || !file.is_regular_file()) continue;
+                out.push_back({found, first + "/cmake/" + path_to_utf8(package.path().filename())});
+            }
+        }
+    }
+    if (ec) return fail("cannot read the tree '" + path_to_utf8(tree) + "': " + ec.message());
+    std::ranges::sort(out, {}, [](tree_cmake_package const& p) { return std::pair{p.name, p.dir}; });
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::string write_tree_packages(std::span<tree_cmake_package const> packages)
+{
+    std::string text;
+    for (tree_cmake_package const& p : packages) text += p.name + " " + p.dir + "\n";
+    return text;
+}
+
+std::vector<tree_cmake_package> parse_tree_packages(std::string_view text)
+{
+    std::vector<tree_cmake_package> out;
+    for (std::size_t at = 0; at < text.size();) {
+        std::size_t const end = std::min(text.find('\n', at), text.size());
+        std::string line{text.substr(at, end - at)};
+        std::erase(line, '\r');
+        if (std::size_t const space = line.find(' '); space != std::string::npos && space > 0) {
+            out.push_back({line.substr(0, space), line.substr(space + 1)});
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
 std::string cmake_package_version(std::string_view version)
 {
     std::string out;
@@ -397,7 +525,8 @@ std::string cmake_package_version(std::string_view version)
     return out;
 }
 
-result<std::map<std::string, std::string>> cmake_package_files(std::span<output_package const> packages, std::vector<std::string>* warnings)
+result<std::map<std::string, std::string>> cmake_package_files(std::span<output_package const> packages, std::vector<std::string>* warnings,
+    std::string const& arch_detect)
 {
     // the patterns of `targets` found among the targets the builds export; the names of other keys keep their products
     std::vector<std::pair<output_package const*, cmake_package_spec>> expanded;
@@ -447,6 +576,24 @@ result<std::map<std::string, std::string>> cmake_package_files(std::span<output_
         }
         views.push_back(v);
     }
+    // the packages of trees, answered from the trees (otok-toml.md 4.13): none in two groups, none of cmake.d
+    std::map<std::string, tree_view> trees;
+    for (output_package const& o : packages) {
+        if (o.tree_group.empty() || o.hidden) continue;
+        for (auto const& [package, in] : o.tree_packages) {
+            std::string const lower = cmake_lower(package);
+            if (auto const it = by_name.find(lower); it != by_name.end()) {
+                return fail("the CMake package '" + package + "' of the tree of " + o.library + " and '" + it->second.spec->name + "' of "
+                    + it->second.package->library + " are one for find_package; give " + it->second.package->library
+                    + " other names with 'cmake' in [deps." + it->second.package->library + "] of otok.toml (cmake = false for none)");
+            }
+            auto const [it, added] = trees.try_emplace(lower, tree_view{package, o.tree_group, in});
+            if (!added && it->second.group != o.tree_group) {
+                return fail("the CMake package '" + package + "' is in the trees of the groups '" + it->second.group + "' and '" + o.tree_group
+                    + "' (otok-toml.md 4.13)");
+            }
+        }
+    }
 
     std::map<std::string, std::string> files;
     for (package_view const& v : views) {
@@ -459,13 +606,14 @@ result<std::map<std::string, std::string>> cmake_package_files(std::span<output_
         files[dir + v.spec->name + "ConfigVersion.cmake"] = version_text(*v.package, *v.spec);
         files[dir + "module/Find" + v.spec->name + ".cmake"] = module_text(*v.package, *v.spec);
     }
-    files[cmake_provider_file] = provider_text(views, packages);
+    files[cmake_provider_file] = provider_text(views, packages, trees, arch_detect);
     return files;
 }
 
-result<void> write_cmake_packages(std::filesystem::path const& dir, std::span<output_package const> packages, std::vector<std::string>& warnings)
+result<void> write_cmake_packages(std::filesystem::path const& dir, std::span<output_package const> packages, std::vector<std::string>& warnings,
+    std::string const& arch_detect)
 {
-    auto files = cmake_package_files(packages, &warnings);
+    auto files = cmake_package_files(packages, &warnings, arch_detect);
     if (!files) return std::unexpected{files.error()};
     std::array<std::string, 2> const owned{cmake_packages_dir, cmake_provider_file};
     auto written = write_generated_files(dir, *files, owned);

@@ -518,6 +518,48 @@ end
     EXPECT_TRUE(specs[6].env.contains("MAKEFLAGS"));
 }
 
+// A slice of both configurations (build-lua-api.md 3.6): no configuration of its own, the flags of each, the slices of each
+// of its dependencies, otok.cmake building both in one Ninja Multi-Config build and the other helpers refusing it.
+TEST_F(build_script, builds_both_configurations_with_cmake)
+{
+    slice.configuration.clear();
+    slice.configurations = {"release", "debug"};
+    slice.toolchain.configurations = {{"release", {{"/O2", "/MD"}, {"/O2", "/MD"}, {}}}, {"debug", {{"/Od", "/MDd"}, {"/Od", "/MDd"}, {}}}};
+    slice_dependency debug_zlib = slice.deps.at("zlib");
+    debug_zlib.prefix = base / "dep-debug";
+    slice.deps.at("zlib").configurations = {{"release", std::make_shared<slice_dependency const>(slice.deps.at("zlib"))},
+        {"debug", std::make_shared<slice_dependency const>(debug_zlib)}};
+    slice.cmake_toolchain = base / "toolchain.cmake";
+    auto out = run(R"(
+function build(slice, options, deps)
+    assert(slice.configuration == nil)
+    assert(#slice.configurations == 2 and slice.configurations[1] == "release" and slice.configurations[2] == "debug")
+    assert(slice.toolchain.configurations.debug.cflags[2] == "/MDd")
+    assert(slice.toolchain.configurations.release.cxxflags[1] == "/O2")
+    assert(deps.zlib.configurations.debug.prefix ~= deps.zlib.configurations.release.prefix)
+    assert(deps.zlib.configurations.release.prefix == deps.zlib.prefix)
+    for _, refused in ipairs{ "make", "autotools", "meson", "b2", "cmake_toolchain" } do
+        local ok, message = pcall(otok[refused], {})
+        assert(not ok and message:find("a slice of both configurations is built by otok.cmake", 1, true), refused .. ": " .. tostring(message))
+    end
+    local ok, message = pcall(otok.cmake, { generator = "Ninja" })
+    assert(not ok and message:find("builds with the generator 'Ninja Multi-Config', not 'Ninja'", 1, true), message)
+    otok.cmake{}
+    return finish(slice)
+end
+)");
+    ASSERT_TRUE(out.has_value()) << out.error().message;
+    ASSERT_EQ(specs.size(), 4u);
+    std::string const dep = path("dep");
+    EXPECT_EQ(specs[0].argv, (std::vector<std::string>{"cmake", "-S", path("source"), "-B", path("build"), "-G", "Ninja Multi-Config",
+        "-DCMAKE_TOOLCHAIN_FILE=" + path("toolchain.cmake"), "-DCMAKE_MAKE_PROGRAM=ninja", "-DCMAKE_INSTALL_PREFIX=" + path("prefix"),
+        "-DCMAKE_CONFIGURATION_TYPES=Release;Debug", "-DCMAKE_DEFAULT_BUILD_TYPE=Release", "-DCMAKE_CROSS_CONFIGS=all", "-DCMAKE_DEFAULT_CONFIGS=all",
+        "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_PREFIX_PATH=" + dep, "-DCMAKE_FIND_ROOT_PATH=" + dep, "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"}));
+    EXPECT_EQ(specs[1].argv, (std::vector<std::string>{"cmake", "--build", path("build"), "--parallel", "4"}));
+    EXPECT_EQ(specs[2].argv, (std::vector<std::string>{"cmake", "--install", path("build"), "--config", "Release"}));
+    EXPECT_EQ(specs[3].argv, (std::vector<std::string>{"cmake", "--install", path("build"), "--config", "Debug"}));
+}
+
 // The compilers of otok.autotools and otok.make (build-lua-api.md 6.2): with the driver flags, which libtool drops from
 // the links of shared libraries; otok.autotools takes them off the flags; a call's own compilers and flags stay as they are.
 TEST_F(build_script, autotools_puts_the_driver_flags_into_the_compilers)
@@ -1126,6 +1168,28 @@ end
     EXPECT_EQ(dll->libraries.at("p").filename(), "p.lib");
     EXPECT_EQ(dll->runtimes.at("p").filename(), "p.dll");
     EXPECT_EQ(dll->symbols.at("p").filename(), "p.pdb");
+
+    // a tree recipe's installation (build-lua-api.md 8), with programs or alone, nothing else beside it
+    auto tree = run(R"(
+function build(slice)
+    otok.write(slice.prefix .. "/bin/moc.exe", "moc")
+    return { tree = slice.prefix, programs = { moc = slice.prefix .. "/bin/moc.exe" } }
+end
+)");
+    ASSERT_TRUE(tree.has_value()) << tree.error().message;
+    ASSERT_TRUE(tree->tree.has_value());
+    EXPECT_TRUE(tree->libraries.empty());
+    EXPECT_FALSE(tree->headers.has_value());
+    for (returned const& r : std::vector<returned>{
+             {"{ tree = slice.prefix, libraries = {} }", "build.lua: build returned 'libraries' beside 'tree', which holds everything"},
+             {"{ tree = slice.prefix, headers = slice.prefix }", "build.lua: build returned 'headers' beside 'tree'"},
+             {"{ tree = slice.prefix .. '/bin/moc.exe' }", "build.lua: tree is not a directory"},
+             {"{ tree = slice.build }", "is not inside slice.prefix"},
+         }) {
+        auto out = run("function build(slice)\n    otok.write(slice.prefix .. '/bin/moc.exe', 'moc')\n    return " + r.value + "\nend\n");
+        ASSERT_FALSE(out.has_value()) << r.value;
+        EXPECT_NE(out.error().message.find(r.message), std::string::npos) << r.value << ": " << out.error().message;
+    }
 
     auto missing = run("x = 1\n");
     ASSERT_FALSE(missing.has_value());

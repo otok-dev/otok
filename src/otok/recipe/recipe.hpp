@@ -218,6 +218,13 @@ struct recipe
     standard_constraints standards;  // the C and C++ standards it builds with (recipe-toml.md 3)
     // `headers-slice` (recipe-toml.md 11.3): one slice for a package of products of headers only; none: as the products say
     std::optional<bool> headers_slice;
+    // `independent-copies` (recipe-toml.md 3, otok-toml.md 5): no global state that changes, so copies of it in several
+    // dynamic libraries are not reported
+    bool independent_copies = false;
+    // `consumer = "tree"` (recipe-toml.md 3.2): the consumer gets the tree the library's installation made, no products;
+    // `tree_group`, the directory of the output its tree is laid over the others' of the group in (the library by default)
+    bool tree = false;
+    std::string tree_group;
 
     recipe_source source;
     std::vector<recipe_resource> resources;
@@ -239,6 +246,11 @@ struct recipe
     std::vector<toolchain_requirement> toolchains;
     std::vector<std::string> programs;           // `[tool] programs` (recipe-toml.md 3.1); empty: not a tool recipe
     std::vector<product_link> tool_link_libraries;   // `[tool] link.libraries`: the system libraries the programs load
+    std::vector<product_link> tree_link_libraries;   // `[tree] link.libraries`: those the binaries of a tree load (recipe-toml.md 3.2)
+    // `[system]` (recipe-toml.md 3.3): the pkg-config modules of the build machine the build takes (`library` the module's
+    // name), and the packages of each distribution that give them
+    std::vector<product_link> system_modules;
+    std::map<std::string, std::vector<std::string>> system_packages;
     std::vector<option_values> publish_checks;
     std::map<std::string, toml::table, std::less<>> publish_targets;   // `[publish.<target>]`, as written
 

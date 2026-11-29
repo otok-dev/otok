@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <set>
 #include <span>
@@ -66,6 +67,10 @@ struct command_context
     std::filesystem::path launcher{};
     // Runs the version commands of toolchains (recipe-toml.md 13); tests replace it.
     version_probe probe_version = run_version_command;
+    // The machine's pkg-config, asked for the modules of recipes' [system] (recipe-toml.md 3.3), and the text of its
+    // os-release; empty and nothing: the machine's own (machine_pkg_config, read_os_release). Tests answer them.
+    pkg_config_runner system_pkg_config{};
+    std::optional<std::string> os_release{};
     // The calls of web APIs (`otok publish` to GitHub); empty: libcurl. Tests answer them.
     http_transport http{};
     // Entries read as if the index had them: those `otok publish` builds together (DESIGN 7.4).

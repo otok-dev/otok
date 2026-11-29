@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "otok/builder/system_modules.hpp"
 #include "otok/builder/target.hpp"
 #include "otok/builder/toolchains.hpp"
 #include "otok/cache/shared.hpp"
@@ -173,6 +174,10 @@ struct build_settings
     std::vector<std::filesystem::path> denied_reads;    // in the sandbox: HOME
     std::filesystem::path launcher;         // otok itself, for otok.b2 (build-lua-api.md 6.2); empty: none
     toolchain_choice toolchains;            // check_toolchains: what each recipe declares, as found
+    // the machine's pkg-config, asked for the modules of recipes' [system] (recipe-toml.md 3.3), and its os-release, which
+    // names the distribution whose packages the message of a lack names; nothing: such recipes are refused
+    std::shared_ptr<system_pkg_config> system;
+    std::string os_release;
     // the tool packages of the project's [tool-deps] are built though no recipe uses them: the build of a tool recipe by
     // otok publish (resolve_settings::tool_roots)
     bool tool_roots = false;
@@ -276,6 +281,7 @@ private:
         language_standards standards;
         compile_flags project;
         chosen_toolchains const* toolchains = nullptr;
+        std::optional<system_modules> system;   // the modules of [system] this slice takes (recipe-toml.md 3.3)
         std::vector<std::string> inherited; // the defines of the dependencies' products (build-lua-api.md 4)
         std::vector<std::string> defines;   // its own products', then the dependencies'
         std::filesystem::path entry;

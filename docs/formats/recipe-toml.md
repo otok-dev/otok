@@ -86,6 +86,8 @@ options = { no-deprecated = true, features = ["no-legacy"] }
 |---|---|---|
 | `[recipe]` | yes | 3 |
 | `[tool]` | no | 3.1 |
+| `[tree]` | no, and only with `consumer = "tree"` | 3.2 |
+| `[system]` | no, and only for `linux` | 3.3 |
 | `[source]` | yes | 4 |
 | `[[resource]]` | no | 5 |
 | `[platforms]` | yes | 6 |
@@ -93,7 +95,7 @@ options = { no-deprecated = true, features = ["no-legacy"] }
 | `[options.<name>]` | no | 8 |
 | `[deps.<library>]` | no | 9 |
 | `[tool-deps.<library>]` | no | 10 |
-| `[[product]]` | yes (at least one), except in a tool recipe (3.1) | 11 |
+| `[[product]]` | yes (at least one), except in a tool recipe (3.1); none in a recipe of a tree (3.2) | 11 |
 | `[cmake.<package>]` | no | 11.4 |
 | `[apple]` | no | 12 |
 | `[toolchains]` | no | 13 |
@@ -121,6 +123,9 @@ The recipe directory is described in section 15.
 | `keywords` | array of strings, ≤ 10, each `[a-z0-9-]{1,32}` | `[]` | For search. |
 | `linkage` | array of `"static"`, `"dynamic"` | `["static"]` | What the build can produce (`otok-toml.md` 5): `build.lua` reads the chosen one as `slice.linkage` (`build-lua-api.md` 3). A project asking for another fails to resolve. |
 | `headers-slice` | boolean | — (from the products) | Whether a package whose products are all of headers only is built from one slice of the target (11.3): `false` never, `true` always, a product holding libraries then an error. |
+| `independent-copies` | boolean | `false` | The library keeps no global state that changes after it is loaded (its tables constant, its objects made and freed by the caller), so copies of it in several dynamic libraries of an output do not disturb each other, and otok does not report them (`otok-toml.md` 5). For zlib, libpng, libjpeg, PCRE2, Brotli, zstd, LZ4, XZ, FreeType, HarfBuzz; not for OpenSSL, SQLite, libxml2, curl, protobuf, Abseil, ICU. |
+| `consumer` | `"products"` or `"tree"` | `"products"` | What the consumer gets: the products of `[[product]]` in otok's layout of the target, or the tree the library's own installation made (3.2). |
+| `tree-group` | `[A-Za-z0-9_.+-]{1,64}` | the library name | With `consumer = "tree"` only: the group whose trees are laid over each other in the output (3.2). |
 | `c-standard`, `cxx-standard` | string | — (any) | The C and C++ standards the library builds with, as constraints of two-digit standard numbers (`">= 99"`, `">= 14, <= 20"`; common 3.2 in the `dotted` scheme), compared by year, so that `">= 99"` allows C11. A project asking for another (`otok-toml.md` 5.1) fails to resolve; without the project's, the lowest standard every recipe of the target allows is chosen. Without them, any standard is tried. Not for a recipe that delivers its source. |
 
 ### 3.1 `[tool]`
@@ -146,6 +151,96 @@ Tool slices are built by the target of the build machine (`otok-toml.md` 7): `ma
 `windows`. A tool recipe is of one of them, like any recipe (6.1), so a tool for every machine is three variants:
 `supported = ["macosx"]` with `build-on = ["macos/xcode"]`, `["linux"]` with `["linux/gcc", "linux/clang"]`,
 `["windows"]` with `["windows/msvc", "windows/clang-cl"]`.
+
+### 3.2 Trees
+
+Some libraries are used through their own installation and nothing else: Qt's CMake package is an API
+(`qt_add_executable`, `qt_add_resources`, AUTOMOC through `Qt6::moc`, its deployment functions) that no table of
+`[cmake]` (11.4) can give, and Qt loads plugins from `plugins/` of its prefix at run time. With `consumer = "tree"` the
+consumer gets the directory the library's build installed, in its own layout, laid out in the output by `otok-toml.md`
+4.13:
+
+```toml
+[recipe]
+api = 1
+library = "qtsvg"
+name = "qtsvg"
+version = "6.12.0"
+revision = 1
+license = "LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only"
+license-files = ["LICENSES/LGPL-3.0-only.txt", "LICENSES/GPL-2.0-only.txt", "LICENSES/GPL-3.0-only.txt"]
+description = "Qt SVG: rendering and displaying SVG drawings"
+consumer = "tree"
+tree-group = "Qt"
+
+[deps.qtbase]
+recipe = "apotocki/qtbase"
+version = "= 6.12.0"
+```
+
+- A tree recipe has no `[[product]]`, `[cmake.<package>]` or `[apple]` table, and `build` returns `tree` instead of
+  `libraries` and `headers` (`build-lua-api.md` 8). It may have `[tool]` too.
+- `tree-group` names the directory of the output that holds the tree: the trees of every library of one group are laid
+  over each other there, as modules of Qt are installed into the prefix of qtbase in a usual build. Its default is the
+  library name, a group of one.
+- Its dependencies are tree libraries and libraries of products alike; a recipe with products depending on a tree
+  library is an error, since its products would hold libraries the consumer gets only from the tree's own CMake.
+- On a target that builds both configurations of a tree in one slice (`windows`), a project asking for `debug` and
+  `release` gets one slice of both (`build-lua-api.md` 3.6).
+- Trees exist on `linux` and `windows`: `[platforms] supported` with another target is an error for now.
+
+`[tree]` holds what only a tree has:
+
+```toml
+[tree]
+link = { libraries = ["xcb", "xkbcommon", "fontconfig", "GL"] }
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `link` | table with `libraries` only | The system libraries the binaries of the tree load, as `[tool] link` (3.1): an array of strings or `{ library, when }` tables, `when` with `option` and `os` conditions (9.1). They pass the check of what its libraries and programs load (`build-lua-api.md` 8): `xcb` allows `libxcb.so.1`. For interfaces of the system the consumer's machine has (the window system, OpenGL, fontconfig), not for a library a recipe builds. |
+
+### 3.3 `[system]`
+
+What the build takes of the build machine's own system: the development files of interfaces the consumer's machine
+has (the window system, OpenGL, fontconfig, CUPS), named by their pkg-config modules, and the packages that give them
+on the distributions the recipe knows.
+
+```toml
+[system]
+pkg-config = ["xcb", "xcb-cursor", "xkbcommon-x11", "fontconfig", "gl", { module = "cups", when = { option = "print" } }]
+packages = { debian = ["libxcb1-dev", "libxcb-cursor-dev", "libxkbcommon-x11-dev", "libfontconfig-dev", "libgl-dev",
+    "libcups2-dev"], fedora = ["libxcb-devel", "xcb-util-cursor-devel", "libxkbcommon-x11-devel", "fontconfig-devel",
+    "mesa-libGL-devel", "cups-devel"] }
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `pkg-config` | array of strings or `{ module, when }` tables | The pkg-config modules the build uses, `when` with `option` and `os` conditions (9.1). |
+| `packages` | table: distribution → array of strings | The packages that install them, by the `ID` of a distribution's `/etc/os-release` (`debian`, `ubuntu`, `fedora`, `rhel`, `arch`, `alpine`, `opensuse`), `[a-z0-9._-]`; a superset of what the active modules need is fine. Optional: without it otok names the missing modules alone. |
+
+For each slice, before its build (`build-lua-api.md` 5):
+
+- otok asks the machine's own pkg-config (`pkg-config` or `pkgconf` of the system's directories, which the
+  development packages bring) for the version of every module whose `when` holds (`--modversion`; not `--exists`,
+  which asks for each module of `Requires.private` too); one missing is an error naming the modules and,
+  for the distribution of `/etc/os-release` (its `ID`, then each word of its `ID_LIKE`), the packages of `packages`:
+  "the build machine lacks the pkg-config modules xcb-cursor, cups of [system] (recipe-toml.md 3.3); on ubuntu
+  (debian): libxcb1-dev libxcb-cursor-dev …". A machine without pkg-config is told to install it.
+- The modules and those they require are copied into
+  `otok-system-pkgconfig/` of `slice.build`, which the slice's `PKG_CONFIG_LIBDIR` names: the build finds by pkg-config
+  these of the system's and nothing else of it (the rest of the machine stays hidden, as for every slice). Those they
+  require are the modules of their `Requires`, to their ends, each one needed as the modules of `[system]` are, and of
+  their `Requires.private` those the machine has: a dynamic build never needs them, and a distribution may leave them
+  out (Ubuntu's `cups.pc` names gnutls and avahi-client, which `libcups2-dev` does not bring).
+- The version of each of those modules is in the slice key (`cache-key.md` 3): a build against other system
+  libraries is another slice, also in a shared build cache.
+- The libraries those modules link (each `-l` of their `Libs`, not of `Libs.private`) pass the check of what the
+  slice's libraries and programs load (`build-lua-api.md` 8), as those of `link` (3.1, 3.2, 11) do.
+
+`[system]` exists for the targets that build for the machine's own system (`linux`); in a recipe whose `supported`
+names another target it is an error. A sysroot of pinned packages in place of the machine's would answer the same
+modules later.
 
 ## 4. `[source]`
 
@@ -538,7 +633,7 @@ differing only in case are an error.
 | Key | Type | Meaning |
 |---|---|---|
 | `targets` | table: target name or pattern (below) → product name or array of product names | — (required, non-empty). Each target is an interface target holding the products named (their `otok::<product>`). A name holds `::` (`<namespace>::<name>`, so that it cannot be a target of the consumer's own) and does not start with `otok::`. A target is defined only when every product it names exists (their `when` holds). |
-| `components` | table: component name → product name or array of product names | `find_package(<package> COMPONENTS …)`: a component is found when every product it names exists. Without it, a call naming components finds none of them. |
+| `components` | table: component name or braces (below) → product name or array of product names | `find_package(<package> COMPONENTS …)`: a component is found when every product it names exists. Without it, a call naming components finds none of them. |
 | `variables` | table: variable name → product name, array of product names, or `{ include = "<product>" }` | Variables of the package beyond those every package gets (`otok-toml.md` 4.12): a product name is its `otok::<product>` (link items), `include` the include directories of the product's headers. Names `[A-Za-z_][A-Za-z0-9_]*`. |
 
 A key of `targets` names targets in one of three forms; the braces and the star go in its last part only, after the last
@@ -561,6 +656,17 @@ package): such libraries list their targets.
 
 [cmake.zstd.targets]
 "zstd::libzstd{,_static,_shared}" = "Zstd"
+```
+
+A key of `components` is a component name, or one group of braces of alternatives (`"{core,calib}"`, which names
+`core` and `calib`; an alternative may be empty, as in `targets`). Braces have no namespace there, and a group needs two
+alternatives, without repeats. A pattern is not a component: the components a package has are those its find module
+or config asks for, so a star is an error.
+
+```toml
+[cmake.OpenCV.components]
+"{core,calib,dnn,imgproc,world}" = "OpenCV"
+"{SSL,Crypto}" = "OpenSSL"
 ```
 
 Products named are products of this recipe. The project may replace or drop the tables (`otok-toml.md` 6: `cmake` in
@@ -802,7 +908,7 @@ refer to existing products and libraries, no dependency cycles, a product of hea
 `headers` or `defines`, `headers = false` only with libraries, `headers-slice = true` only with a product of headers only, an `alternatives` group named by two products or more and
 held twice by no product (11.2); `[cmake.<package>]` (11.4): package, target, component and variable names of their
 syntax, targets with `::` and not in `otok::`, braces and stars only in the last part of a target, one group of braces of two
-alternatives or more without repeats, not with a star, no target named twice in a package, no two packages differing only in case, products named that exist; at least one product unless `[tool]` is there; `[tool] programs`
+alternatives or more without repeats, not with a star, no target named twice in a package, no two packages differing only in case, products named that exist; at least one product unless `[tool]` is there or `consumer = "tree"`; a tree recipe (3.2) without `[[product]]`, `[cmake]`, `[apple]` or `headers-slice`, `tree-group` and `[tree]` only with it, `supported` of `linux` and `windows` only; `[system]` (3.3) only with `supported` of `linux`, its modules of pkg-config's names (no spaces or commas), `when` with `option` and `os` only, distributions `[a-z0-9._-]` with packages without repeats; `[tool] programs`
 names without repeats; `default-recipe` of a toolchain without `targets` and not beside a tool dependency on the same library; referenced files (patches,
 wrappers, privacy manifest, license files of the recipe directory) exist; `license-files` paths are
 unique; directory limits (15).
@@ -817,7 +923,7 @@ is left aside (`index.md` 3.2).
 After fetching: the `license-files` of the source exist in it; patches apply.
 
 After building a slice: every library named by a product whose `when` holds was returned by
-`build.lua`; the programs it returns are those of `[tool] programs`, files in `slice.prefix`.
+`build.lua`; the programs it returns are those of `[tool] programs`, files in `slice.prefix`. A tree recipe returns `tree`; no text file of it names the work directory or the cache (`build-lua-api.md` 8).
 
 A recipe that delivers its source (12.1): no `build.lua`; no `[[resource]]`, `[vars]`, `[options]`,
 `[deps]`, `[tool-deps]`, `[toolchains]`, `[tool]`, `[cmake]` or `linkage`; products with a name only; platforms

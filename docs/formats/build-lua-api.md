@@ -91,7 +91,8 @@ A read-only table. Paths are absolute, with `/` as separator on every host.
 | `host_libc` | string or nil | The C library of a Linux build machine, `"glibc"` or `"musl"` (`when = { host }` writes the second `linux-<arch>-musl`); nil on other machines. A tool recipe of glibc release binaries builds from source where it is `"musl"`. |
 | `compiler` | string | The compiler of the environment: `"xcode"`, `"ndk"`, `"msvc"`, `"clang-cl"`, `"gcc"`, `"clang"`. |
 | `triple` | string | Clang target triple with deployment version: `"arm64-apple-ios15.0-simulator"`. |
-| `configuration` | string | `"release"` or `"debug"`. |
+| `configuration` | string or nil | `"release"` or `"debug"`; nil in a slice of both configurations (3.6). |
+| `configurations` | array of strings | The configurations the slice builds: `{ "release" }`, `{ "debug" }`, or `{ "release", "debug" }` in a slice of both (3.6); empty in the `headers` slice. |
 | `linkage` | string | `"static"` or `"dynamic"`: what the project asks for (`otok-toml.md` 5), one of the recipe's `[recipe] linkage`; `"static"` in tool slices. |
 | `c_standard` | integer or nil | The C standard of the target (`otok-toml.md` 5.1), `11`: the project's, or the lowest the recipes allow; nil when there is none and the recipe chooses. Its flag is in `toolchain.cflags` (none for C89 and C99 with MSVC), and the helpers pass it on (6.2). |
 | `cxx_standard` | integer or nil | The C++ standard of the target (`otok-toml.md` 5.1), `23`: the project's, or the lowest the recipes allow; nil when there is none and the recipe chooses. Its flag is in `toolchain.cxxflags`, and the helpers pass it on (6.2). |
@@ -200,6 +201,34 @@ function build(slice, options, deps)
 end
 ```
 
+### 3.6 Trees and the slice of both configurations
+
+A tree recipe (`recipe-toml.md` 3.2) installs its library into `slice.prefix` as the library's build lays it out, and
+returns that directory as `tree` (8).
+
+On `windows` a tree package of both configurations is built in one slice for both, given as the slice of each: Qt
+records each configuration it builds in its installed CMake files and builds its tools once, so two installations of
+one configuration each cannot be laid over each other, while one build of both (Qt's `-debug-and-release`) gives one
+tree that a consumer with any generator uses in both. There:
+
+- `configuration` is nil and `configurations` is `{ "release", "debug" }`; the slice's `name` is that of its platform
+  and architecture, without a configuration.
+- `slice.toolchain` holds the flags the configurations share; `slice.toolchain.configurations.release` and
+  `.debug` hold what each adds (`cflags`, `cxxflags`, `ldflags`: optimization, the CRT, `_ITERATOR_DEBUG_LEVEL`).
+- The toolchain file has the flags of each configuration in `CMAKE_<LANG>_FLAGS_<CONFIG>` and
+  `CMAKE_<KIND>_LINKER_FLAGS_<CONFIG>` (Debug's for `DEBUG`, Release's for the others) and the CRT of each
+  (`CMAKE_MSVC_RUNTIME_LIBRARY` `MultiThreaded$<$<CONFIG:Debug>:Debug>DLL`). `otok.cmake` configures with the generator
+  `Ninja Multi-Config` (its default there, and the only one it takes), `CMAKE_CONFIGURATION_TYPES` `Release;Debug`,
+  `CMAKE_DEFAULT_BUILD_TYPE` `Release`, `CMAKE_CROSS_CONFIGS` and `CMAKE_DEFAULT_CONFIGS` `all` (what Qt sets for itself),
+  builds once without `--config`, and installs each configuration into `slice.prefix`. The other helpers refuse the slice
+  (`otok.make`, `otok.autotools`, `otok.meson`, `otok.b2`, `otok.cmake_toolchain`); `otok.run` works.
+- Each entry of `deps` (4) has `configurations.release` and `configurations.debug`, the fields of that configuration's
+  slice of the dependency; its own fields are those of `release`. A dependency built in a slice of both gives one slice
+  under both.
+
+On `linux` the trees of the two configurations are separate slices as for any recipe: Qt's debug and release
+libraries have the same names there.
+
 ## 4. `options` and `deps`
 
 `options` is a read-only table of the merged option values (`recipe-toml.md` 8): every declared
@@ -237,7 +266,10 @@ addition; it is built for the tool slice. `tools` is therefore reserved and cann
   `PATH` is the directories of its compilers, then `/usr/bin:/bin:/usr/sbin:/sbin`; in `windows/msvc` and
   `windows/clang-cl` the environment `vcvarsall.bat` makes from Windows' own variables, unless otok runs in a Visual
   Studio developer prompt, whose environment is the user's choice of Visual Studio and is taken as it is. `PKG_CONFIG_LIBDIR` is empty in every
-  target, so pkg-config finds the dependencies (through `PKG_CONFIG_PATH`, 6.2) and nothing installed on the machine.
+  target, so pkg-config finds the dependencies (through `PKG_CONFIG_PATH`, 6.2) and nothing installed on the machine,
+  but for the modules of the recipe's `[system]` (`recipe-toml.md` 3.3): `PKG_CONFIG_LIBDIR` is then
+  `otok-system-pkgconfig/` of `slice.build`, holding copies of them and of the modules they require, and nothing else
+  of the system's.
   Calls may add or override variables (`env = { FOO = "1" }`) or remove them (`env = { FOO = false }`).
 - **Program lookup.** A program name without `/` is looked up in that `PATH`; a name with `/` is a
   path relative to the working directory.
@@ -471,11 +503,18 @@ measures (pinned hashes, git sources, reviewable diffs, advisories).
 | `headers` | path, or table: library name → path | Public headers: one directory for all libraries, or one per library. A recipe with a product of headers only (`recipe-toml.md` 11.1) returns one directory. |
 | `module_map` | path, or table: library name → path | Optional hand-written module map replacing the generated one (Apple). It is placed in `Headers/<module>/module.modulemap` of the XCFramework (`otok-toml.md` 4), so its paths start from there: `header "../openssl/ssl.h"`. |
 | `data` | table: file name → path | Optional files the consumer ships beside the libraries and loads at run time (ICU's `icudt79l.dat`). otok packages them into `data/` of the library's output (`otok-toml.md` 4, 4.1) as they are; the consumer decides how they reach the product. Names are `[A-Za-z0-9._-]+`, not starting with `.`. Every slice of a target returns the same names with the same contents. |
-
 | `programs` | table: program name → path or `{ script, interpreter }` | A tool recipe's programs (`recipe-toml.md` 3.1): none but those of `[tool] programs`, every one of them in the slices of a tool package (a library that is a tool too builds them there only, 13.2), each a file (on Windows the `.exe`). A script that is no program of the system (Meson, Python) is `{ script = <path>, interpreter = "python" }`: `interpreter` names a toolchain of the recipe, which otok puts before the script wherever a build starts it. A recipe without `[tool]` returns none. |
+| `tree` | path | A tree recipe's installation (`recipe-toml.md` 3.2; 3.6): a directory, normally `slice.prefix`, kept as it is with every file in it. |
 
-`libraries` and `headers` are required, except in a tool recipe without products, which returns `programs` only; other
-fields are an error. Every path must exist and lie
+`libraries` and `headers` are required, except in a tool recipe without products, which returns `programs` only, and in
+a tree recipe, which returns `tree` (and, being a tool too, `programs`): the tree holds its data itself; other fields are
+an error.
+
+The libraries and programs of a tree are every file of it that is a static archive, an ELF, Mach-O or PE file: otok
+checks them as returned libraries and programs below (the architecture, what they load, the paths fixed at link time),
+and rewrites its pkg-config files. A text file of the tree that names the work directory or otok's cache fails the build,
+naming the files: the recipe removes or fixes them (Qt's `sbom/*.spdx` and `QtBuildInternalsExtra.cmake` record the
+build's prefix and source tree). Every path must exist and lie
 inside `slice.prefix` (relative paths are taken from `slice.source`, as in 6.3). otok checks that every
 library is for the slice's architecture, that every library a product needs is present
 (`recipe-toml.md` 16), and that every slice returns the same library names.
@@ -497,7 +536,9 @@ musl musl's `libc.so`, `libc.musl-*` (Alpine's name) and `ld-musl-*`; `apple`: e
 `/usr/lib/` and `/System/`); a name without a directory or starting with `@rpath/`, `@loader_path/` or
 `@executable_path/` whose file name is a file of the slice's prefix or of a directory of a library of a dependency,
 direct or not; or a library of the `link` of the recipe's products (`recipe-toml.md` 11): `z` allows `libz.so…`, or of
-`[tool] link` (`recipe-toml.md` 3.1) for a tool's programs: `crypt` allows `libcrypt.so.1`.
+`[tool] link` (`recipe-toml.md` 3.1) for a tool's programs: `crypt` allows `libcrypt.so.1`, or of `[tree] link` (`recipe-toml.md` 3.2) for the binaries
+of a tree, or one the modules of `[system]` link (`recipe-toml.md` 3.3: each `-l` of their `Libs`). Every
+file of a dependency's tree counts as a library of that dependency.
 Anything else, such as `libpng16.so.16` from the machine's `/usr/lib` or `/opt/homebrew/lib/libpng16.16.dylib`, fails
 the build. Universal Mach-O files and PE images are not read; `android` and `windows` do not check (their
 toolchains see the NDK or the CRT and SDK only), nor static `apple` slices, which load nothing.

@@ -15,6 +15,7 @@
 #include "otok/target/android/android_target.hpp"
 #include "otok/target/apple/apple_recipe.hpp"
 #include "otok/target/apple/apple_target.hpp"
+#include "otok/target/linux/linux_target.hpp"
 #include "otok/target/windows/windows_target.hpp"
 #include "test_util.hpp"
 
@@ -581,6 +582,37 @@ TEST(recipe, cmake_targets_are_named_once)
     EXPECT_TRUE(p.reports("the target 'a::b' is named twice in cmake.LZ4.targets")) << messages(p.diags);
 }
 
+// recipe-toml.md 11.4: components take the alternatives of braces too, without a namespace
+TEST(recipe, reads_the_braces_of_cmake_components)
+{
+    auto p = parse(head_text + source_text + platforms_text
+        + "[[product]]\nname = \"OpenCV\"\nlibraries = [\"opencv_world\"]\n[[product]]\nname = \"ssl\"\nlibraries = [\"ssl\"]\n"
+          "[[product]]\nname = \"crypto\"\nlibraries = [\"crypto\"]\n"
+          "[cmake.OpenCV]\ntargets = { \"OpenCV::OpenCV\" = \"OpenCV\" }\n"
+          "[cmake.OpenCV.components]\n\"{core,calib,world}\" = \"OpenCV\"\n\"{SSL,Crypto}\" = [\"ssl\", \"crypto\"]\n\"gl{,_x}\" = \"OpenCV\"\n"
+          "plain = \"OpenCV\"\n");
+    ASSERT_TRUE(p.r) << messages(p.diags);
+    EXPECT_EQ(p.r->cmake[0].components,
+              (std::vector<cmake_name>{{"core", {"OpenCV"}}, {"calib", {"OpenCV"}}, {"world", {"OpenCV"}}, {"SSL", {"ssl", "crypto"}},
+                                       {"Crypto", {"ssl", "crypto"}}, {"gl", {"OpenCV"}}, {"gl_x", {"OpenCV"}}, {"plain", {"OpenCV"}}}));
+}
+
+TEST(recipe, cmake_component_braces_are_checked)
+{
+    auto const head = std::string{"[cmake.OpenCV]\ntargets = { \"OpenCV::OpenCV\" = \"OpenCV\" }\n[cmake.OpenCV.components]\n"};
+    EXPECT_TRUE(parse_with(head + "\"{core}\" = \"OpenCV\"\n").reports("needs two alternatives or more in its braces"));
+    EXPECT_TRUE(parse_with(head + "\"{core,core}\" = \"OpenCV\"\n").reports("has the alternative 'core' twice in its braces"));
+    EXPECT_TRUE(parse_with(head + "\"{a,b}{c}\" = \"OpenCV\"\n").reports("has one group of braces { … } at most"));
+    EXPECT_TRUE(parse_with(head + "\"{core,a b}\" = \"OpenCV\"\n")
+                    .reports("names 'a b', which is not a valid component name ([A-Za-z0-9_.+-]{1,64})"));
+    EXPECT_TRUE(parse_with(head + "\"{core,*}\" = \"OpenCV\"\n").reports("is not a valid component name"));
+    EXPECT_TRUE(parse_with(head + "\"{core,{x}}\" = \"OpenCV\"\n").reports("has one group of braces { … } at most"));
+    EXPECT_TRUE(parse_with(head + "\"{,}\" = \"OpenCV\"\n").reports("has the alternative '' twice in its braces"));
+    EXPECT_TRUE(parse_with(head + "\"{,x}\" = \"OpenCV\"\n").reports("names '', which is not a valid component name"));
+    EXPECT_TRUE(parse_with(head + "\"{core,calib}\" = \"OpenCV\"\n\"calib\" = \"OpenCV\"\n")
+                    .reports("the component 'calib' is named twice in cmake.OpenCV.components"));
+}
+
 TEST(recipe, cmake_targets_are_not_otok_s)
 {
     EXPECT_TRUE(parse_with("[cmake.LZ4]\ntargets = { \"otok::LZ4\" = \"LZ4\" }\n").reports("not in otok::"));
@@ -787,6 +819,113 @@ TEST(recipe, reads_headers_slice)
     EXPECT_TRUE(with("headers-slice = true\n", product_text)
                     .reports("'headers-slice' in recipe is true, but no product has headers only (libraries = []) (recipe-toml.md 11.3)"));
     EXPECT_TRUE(with("headers-slice = 1\n", headers).reports("'headers-slice' in recipe"));
+}
+
+// recipe-toml.md 3, otok-toml.md 5: copies of the library that do not disturb each other
+TEST(recipe, reads_independent_copies)
+{
+    auto const with = [&](std::string const& key) { return parse(head_text + key + source_text + platforms_text + product_text); };
+    auto unsaid = with("");
+    ASSERT_TRUE(unsaid.r.has_value()) << messages(unsaid.diags);
+    EXPECT_FALSE(unsaid.r->independent_copies);
+    auto said = with("independent-copies = true\n");
+    ASSERT_TRUE(said.r.has_value()) << messages(said.diags);
+    EXPECT_TRUE(said.r->independent_copies);
+    EXPECT_TRUE(with("independent-copies = \"yes\"\n").reports("'independent-copies' in recipe"));
+}
+
+// recipe-toml.md 3.3: the pkg-config modules of the build machine, and the packages that give them
+TEST(recipe, reads_system)
+{
+    std::string const options = "[options.print]\ntype = \"bool\"\ndefault = false\ndoc = \"d\"\n";
+    target_info const* const linux_targets[] = {&target::linux::info()};
+    std::string const linux = "[platforms]\nsupported = [\"linux\"]\nbuild-on = [\"linux/gcc\"]\n";
+    auto const with = [&](std::string const& table) {
+        parsed p;
+        p.r = parse_recipe(head_text + source_text + linux + options + product_text + table, "recipe.toml", linux_targets, {}, p.diags);
+        return p;
+    };
+    auto read = with("[system]\npkg-config = [\"xcb\", { module = \"cups\", when = { option = \"print\" } }]\n"
+                     "packages = { debian = [\"libxcb1-dev\", \"libcups2-dev\"], fedora = [\"libxcb-devel\"] }\n");
+    ASSERT_TRUE(read.r.has_value()) << messages(read.diags);
+    ASSERT_EQ(read.r->system_modules.size(), 2u);
+    EXPECT_EQ(read.r->system_modules[0].library, "xcb");
+    EXPECT_FALSE(read.r->system_modules[0].when.has_value());
+    EXPECT_EQ(read.r->system_modules[1].library, "cups");
+    EXPECT_TRUE(read.r->system_modules[1].when.has_value());
+    EXPECT_EQ(read.r->system_packages.at("debian"), (std::vector<std::string>{"libxcb1-dev", "libcups2-dev"}));
+    EXPECT_EQ(read.r->system_packages.at("fedora"), std::vector<std::string>{"libxcb-devel"});
+    auto without = with("");
+    ASSERT_TRUE(without.r.has_value()) << messages(without.diags);
+    EXPECT_TRUE(without.r->system_modules.empty());
+
+    EXPECT_TRUE(with("[system]\npackages = { debian = [\"x\"] }\n").reports("[system] names its modules in 'pkg-config' (recipe-toml.md 3.3)"));
+    EXPECT_TRUE(with("[system]\npkg-config = \"xcb\"\n").reports("'pkg-config' in system must be an array of strings or { module, when } tables"));
+    EXPECT_TRUE(with("[system]\npkg-config = [\"xcb >= 1\"]\n").reports("'xcb >= 1' in 'pkg-config' in system is not a name of a pkg-config module"));
+    EXPECT_TRUE(with("[system]\npkg-config = [\"xcb\", \"xcb\"]\n").reports("the module 'xcb' is listed twice in 'pkg-config' in system"));
+    EXPECT_TRUE(with("[system]\npkg-config = [{ module = \"xcb\", when = { platform = \"native\" } }]\n").reports("may only test options and 'os' here"));
+    EXPECT_TRUE(with("[system]\npkg-config = [\"xcb\"]\npackages = { Debian = [\"x\"] }\n").reports("'Debian' in 'packages' in system is not an ID of os-release"));
+    EXPECT_TRUE(with("[system]\npkg-config = [\"xcb\"]\npackages = { debian = [\"x\", \"x\"] }\n").reports("the package 'x' is listed twice"));
+    EXPECT_TRUE(with("[system]\npkg-config = [\"xcb\"]\nother = 1\n").reports("unknown key 'other'"));
+
+    // the targets that build for the machine's own system only
+    target_info const* const targets[] = {&target::windows::info()};
+    parsed windows;
+    windows.r = parse_recipe(head_text + source_text + "[platforms]\nsupported = [\"windows\"]\nbuild-on = [\"windows/msvc\"]\n" + product_text
+            + "[system]\npkg-config = [\"xcb\"]\n",
+        "recipe.toml", targets, {}, windows.diags);
+    EXPECT_FALSE(windows.r.has_value());
+    EXPECT_NE(messages(windows.diags).find("[system] is for the targets that build for the machine's own system, not the platform 'windows' of the "
+                                           "target 'windows' (recipe-toml.md 3.3)"),
+        std::string::npos) << messages(windows.diags);
+}
+
+// recipe-toml.md 3.2: the tree of the library's own installation for the consumer, in a group of trees
+TEST(recipe, reads_trees)
+{
+    target_info const* const targets[] = {&target::apple::info(), &target::windows::info()};
+    std::string const windows = "[platforms]\nsupported = [\"windows\"]\nbuild-on = [\"windows/msvc\"]\n";
+    auto const with = [&](std::string const& key, std::string const& rest = {}, std::string const& platforms = {}) {
+        parsed p;
+        p.r = parse_recipe(head_text + key + source_text + (platforms.empty() ? windows : platforms) + rest, "recipe.toml", targets, {}, p.diags);
+        return p;
+    };
+    auto tree = with("consumer = \"tree\"\n");
+    ASSERT_TRUE(tree.r.has_value()) << messages(tree.diags);
+    EXPECT_TRUE(tree.r->tree);
+    EXPECT_EQ(tree.r->tree_group, "lz4");  // the library by default
+    EXPECT_TRUE(tree.r->products.empty());
+    auto grouped = with("consumer = \"tree\"\ntree-group = \"Qt\"\n");
+    ASSERT_TRUE(grouped.r.has_value()) << messages(grouped.diags);
+    EXPECT_EQ(grouped.r->tree_group, "Qt");
+    auto products = with("consumer = \"products\"\n", product_text);
+    ASSERT_TRUE(products.r.has_value()) << messages(products.diags);
+    EXPECT_FALSE(products.r->tree);
+    EXPECT_TRUE(products.r->tree_group.empty());
+    // a tool too
+    auto tool = with("consumer = \"tree\"\n", "[tool]\nprograms = [\"moc\"]\n");
+    ASSERT_TRUE(tool.r.has_value()) << messages(tool.diags);
+    EXPECT_EQ(tool.r->programs, std::vector<std::string>{"moc"});
+
+    // what the binaries of the tree load of the system
+    auto linked = with("consumer = \"tree\"\n", "[tree]\nlink = { libraries = [\"xcb\", { library = \"GL\", when = { os = [\"windows\"] } }] }\n");
+    ASSERT_TRUE(linked.r.has_value()) << messages(linked.diags);
+    ASSERT_EQ(linked.r->tree_link_libraries.size(), 2u);
+    EXPECT_EQ(linked.r->tree_link_libraries[1].library, "GL");
+    EXPECT_TRUE(linked.r->tree_link_libraries[1].when.has_value());
+    EXPECT_TRUE(with("", product_text + "[tree]\nlink = { libraries = [\"xcb\"] }\n").reports("[tree] is only for a recipe with consumer = \"tree\" (recipe-toml.md 3.2)"));
+    EXPECT_TRUE(with("consumer = \"tree\"\n", "[tree]\nlink = { libraries = [\"stdc++\"] }\n").reports("'stdc++'"));
+    EXPECT_TRUE(with("consumer = \"tree\"\n", "[tree]\nprograms = []\n").reports("'programs'"));
+
+    EXPECT_TRUE(with("consumer = \"trees\"\n", product_text).reports("'consumer' in recipe must be \"products\" or \"tree\""));
+    EXPECT_TRUE(with("consumer = \"tree\"\n", product_text).reports("a recipe of a tree has no [[product]]: the consumer gets its tree (recipe-toml.md 3.2)"));
+    EXPECT_TRUE(with("consumer = \"tree\"\n", "[cmake.LZ4]\ntargets = { \"LZ4::LZ4\" = \"LZ4\" }\n")
+                    .reports("[cmake] is not for a recipe of a tree: the consumer finds the tree's own CMake packages (recipe-toml.md 3.2)"));
+    EXPECT_TRUE(with("headers-slice = false\nconsumer = \"tree\"\n").reports("'headers-slice' in recipe is not for a recipe of a tree (recipe-toml.md 3.2)"));
+    EXPECT_TRUE(with("tree-group = \"Qt\"\n", product_text).reports("'tree-group' in recipe is only for a recipe with consumer = \"tree\" (recipe-toml.md 3.2)"));
+    EXPECT_TRUE(with("consumer = \"tree\"\ntree-group = \"Q t\"\n").reports("'Q t' in 'tree-group' in recipe is not a valid group name"));
+    EXPECT_TRUE(with("consumer = \"tree\"\n", {}, platforms_text)
+                    .reports("the platform 'ios' is of the target 'apple', which delivers no trees (recipe-toml.md 3.2)"));
 }
 
 TEST(recipe, reads_products_that_exclude_each_other)
