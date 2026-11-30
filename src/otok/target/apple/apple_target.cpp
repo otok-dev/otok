@@ -49,6 +49,10 @@ target_info const& info()
         .tool_platform = "macosx",  // Apple builds run on a Mac
         // dynamic libraries are frameworks (otok-toml.md 4.10)
         .linkages = {"static", "dynamic"},
+        // a tree per platform and architecture, `macosx-arm64` (otok-toml.md 4.13): no XCFramework or SwiftPM fits one;
+        // on macOS alone, where a tree's tools run on the build machine (docs/PLAN.md decision 156)
+        .trees = true,
+        .tree_platforms = {"macosx"},
         .choices = {{"bundle-id-prefix", {"org.otok"}, {}, check_bundle_id_prefix, true}},
         .packages_dir = "Packages",
         .read_recipe_table = read_recipe_table,

@@ -1968,8 +1968,8 @@ int metadata(parsed_command const& cmd, command_context& ctx)
             o["dir"] = absolute_path(ctx.project_dir / path_from_utf8(ts.output) / (rec.tree ? path_from_utf8(rec.tree_group) : package_output_of(*info, pkg.library)));
             o["tree"] = nlohmann::json(nullptr);
             if (rec.tree) {
-                // its trees: `<arch>`, and `<arch>-debug` beside it where the configurations are not built in one slice
-                // (build-lua-api.md 3.6)
+                // its trees: `<arch>` (`<platform>-<arch>` on a target of several platforms), and `-debug` beside it where the
+                // configurations are not built in one slice (build-lua-api.md 3.6)
                 nlohmann::json trees = nlohmann::json::array();
                 for (nlohmann::json const& t : doc["targets"]) {
                     if (t["name"] != ts.target) continue;
@@ -1979,8 +1979,9 @@ int metadata(parsed_command const& cmd, command_context& ctx)
                     for (std::string const& platform : pc.platforms) {
                         if (!info->find_platform(platform) || !t["architectures"].contains(platform)) continue;
                         for (std::string const& arch : t["architectures"][platform].get<std::vector<std::string>>()) {
-                            for (std::string name : {arch, arch + "-debug"}) {
-                                bool const wanted = name == arch ? release || !debug || info->both_configurations : debug && release && !info->both_configurations;
+                            for (bool const debug_tree : {false, true}) {
+                                std::string name = info->tree_name(platform, arch, debug_tree);
+                                bool const wanted = !debug_tree ? release || !debug || info->both_configurations : debug && release && !info->both_configurations;
                                 if (wanted && std::find(trees.begin(), trees.end(), nlohmann::json(name)) == trees.end()) trees.push_back(std::move(name));
                             }
                         }

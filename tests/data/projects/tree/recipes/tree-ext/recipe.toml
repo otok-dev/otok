@@ -17,8 +17,8 @@ url = "https://example.com/tree-ext-1.0.tar.gz"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
 [platforms]
-supported = ["linux", "windows"]
-build-on = ["linux/gcc", "linux/clang", "windows/msvc", "windows/clang-cl"]
+supported = ["linux", "windows", "macosx"]
+build-on = ["linux/gcc", "linux/clang", "windows/msvc", "windows/clang-cl", "macos/xcode"]
 
 [deps.tree-base]
 version = "= 1.0"

@@ -150,9 +150,9 @@ publisher wrote of it would be taken on trust. Marks of builds, if an index has 
 that builds published recipes, are records of their own, written by that CI.
 | `[tool]`, `[platforms]`, `[options.*]`, `[deps.*]`, `[tool-deps.*]`, `[toolchains]`, `[<target>]` (`[apple]`, …) | the same tables | Copied, option `doc` strings too: `otok info` shows what each option does without fetching the recipe tree. An entry made before the projection kept them has none until it is made anew (3.1); otok reads it all the same. |
 
-Not copied: `[vars]`, `[[product]]`, `[cmake.*]`, `[publish]`, `[metadata]`, `name` (it is in `recipe`), `homepage`,
-`documentation`, `license-files` — they matter for building and for the catalog, both of which read the
-recipe tree.
+Not copied: `[vars]`, `[[product]]`, `[cmake.*]`, `[publish]`, `[metadata]`, `[tree]`, `[system]`, `name` (it is in
+`recipe`), `homepage`, `documentation`, `license-files`, `headers-slice`, `independent-copies`, `consumer`, `tree-group`
+— they matter for building and for the catalog, both of which read the recipe tree.
 
 ### 3.1 Projection
 

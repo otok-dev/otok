@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <filesystem>
 #include <memory>
@@ -34,6 +36,12 @@ using namespace otok::target::apple::detail;
 namespace {
 
 target_info const* const all_targets[] = {&target::apple::info(), &target::android::info(), &target::windows::info(), &target::linux::info()};
+
+#if defined(__aarch64__)
+constexpr char const* machine_arch = "arm64";
+#else
+constexpr char const* machine_arch = "x86_64";
+#endif
 
 slice_names names(std::string platform, std::string arch, std::string deployment = "")
 {
@@ -1534,6 +1542,109 @@ TEST(apple_target, installs_dynamic_frameworks)
     auto bundled = run_process({{path_to_utf8(contents / "MacOS" / "bundled")}, env, base, {}, true});
     ASSERT_TRUE(bundled) << bundled.error().message;
     EXPECT_EQ(bundled->output, "11\n");
+}
+
+// Libraries as their own installed trees on macOS (recipe-toml.md 3.2, otok-toml.md 4.13): a tree per platform and
+// architecture, `macosx-arm64`, the frameworks of a tree with their links, nothing of them in Package.swift; the provider
+// chooses the tree by CMAKE_OSX_ARCHITECTURES and refuses several.
+TEST(apple_target, delivers_trees)
+{
+    auto target = target::apple::make_build_target("", current_environment());
+    if (auto p = target->profile({"macosx", "arm64", "13.0"}); !p) GTEST_SKIP() << "no Xcode here: " << p.error().message;
+    env_vars env = current_environment();
+    for (char const* tool : {"cmake", "ninja"}) {
+        auto found = run_process({{"/usr/bin/env", "which", tool}, env, std::filesystem::current_path(), {}, true});
+        if (!found || !found->success()) GTEST_SKIP() << tool << " is not in PATH";
+    }
+
+    test::temp_dir dir;
+    std::filesystem::path const base = std::filesystem::canonical(dir.path());
+    std::filesystem::path const project = base / "project";
+    ASSERT_TRUE(copy_tree(path_from_utf8(OTOK_TEST_DATA_DIR "/projects/tree"), project));
+    std::string manifest = read_file(project / "otok.toml").value_or("");
+    manifest.replace(manifest.find("[linux]\nbuild-on = [\"linux/gcc\"]\n"), std::string_view{"[linux]\nbuild-on = [\"linux/gcc\"]\n"}.size(),
+        "[apple]\nplatforms = [\"macosx\"]\narchitectures = { macosx = [\"arm64\", \"x86_64\"] }\ndeployment = { macos = \"13.0\" }\n");
+    dir.write("project/otok.toml", manifest);
+
+    std::filesystem::path const cache = base / "cache";
+    auto const otok = [&](std::vector<std::string> const& args, std::ostringstream& out, std::ostringstream& err) {
+        auto parsed = parse_command_line(args, global_options(), command_specs());
+        if (!parsed) return -1;
+        command_context ctx{project, all_targets, nullptr, out, err, [cache](std::string_view name) -> std::optional<std::string> {
+            if (name == "OTOK_CACHE_DIR") return path_to_utf8(cache);
+            if (name == "PATH") return process_environment()(name);  // the toolchains (docs/PLAN.md decision 38)
+            return std::nullopt;
+        }};
+        ctx.make_build_targets = [](machine_config const& config) {
+            std::vector<std::unique_ptr<build_target>> targets;
+            targets.push_back(target::apple::make_build_target(config.xcode, current_environment()));
+            return targets;
+        };
+        return run_command(*parsed, ctx);
+    };
+    std::ostringstream out, err;
+    ASSERT_EQ(otok({"install"}, out, err), 0) << out.str() << err.str();
+
+    std::filesystem::path const trees = project / "Otok" / "Trees";
+    for (std::string const arch : {"arm64", "x86_64"}) {
+        std::filesystem::path const tree = trees / ("macosx-" + arch);
+        EXPECT_TRUE(std::filesystem::exists(tree / "lib/cmake/TreeExt/TreeExtConfig.cmake")) << arch;
+        EXPECT_TRUE(std::filesystem::exists(tree / "include/tree_base.h")) << arch;
+        // a versioned framework keeps its links, and its binary is of the tree's architecture
+        std::filesystem::path const framework = tree / "lib/treeext.framework";
+        EXPECT_TRUE(std::filesystem::is_symlink(framework / "Versions/Current")) << arch;
+        EXPECT_TRUE(std::filesystem::is_symlink(framework / "treeext")) << arch;
+        auto archs = run_process({{"/usr/bin/xcrun", "lipo", "-archs", path_to_utf8(framework / "Versions/A/treeext")}, env, base, {}, true});
+        ASSERT_TRUE(archs) << archs.error().message;
+        EXPECT_EQ(archs->output, arch + "\n");
+    }
+    EXPECT_TRUE(std::filesystem::exists(trees / "licenses/tree-ext/LICENSE"));
+    // nothing of the trees in Package.swift and otok-config.cmake: they are for CMake through their own packages
+    EXPECT_EQ(read_file(project / "Otok" / "Package.swift").value_or("tree").find("tree"), std::string::npos);
+    EXPECT_EQ(read_file(project / "Otok" / "otok-config.cmake").value_or("tree").find("tree"), std::string::npos);
+    std::ostringstream meta, meta_err;
+    ASSERT_EQ(otok({"metadata"}, meta, meta_err), 0) << meta_err.str();
+    nlohmann::json const doc = nlohmann::json::parse(meta.str());
+    bool seen = false;
+    for (nlohmann::json const& pkg : doc["packages"]) {
+        if (pkg["library"] != "tree-base") continue;
+        seen = true;
+        EXPECT_EQ(pkg["outputs"].at(0)["tree"]["trees"], nlohmann::json::array({"macosx-arm64", "macosx-x86_64"}));
+    }
+    EXPECT_TRUE(seen) << meta.str();
+
+    // a consumer of the tree of its architecture, the framework loaded from the tree by the build's run path
+    dir.write("consumer/CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.28)\nproject(consumer C)\n"
+        "find_package(TreeExt REQUIRED)\n"
+        "treebase_add_app(app main.c)\n"
+        "target_link_libraries(app PRIVATE TreeExt::treeext)\n");
+    dir.write("consumer/main.c", "#include \"tree_ext.h\"\n#include \"tree_base.h\"\nint main(void) { return tree_ext_value() + TREEBASE_APP; }\n");
+    std::string const provider = "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=" + path_to_utf8(project / "Otok" / "otok-provider.cmake");
+    auto const configure = [&](std::string const& build, std::string const& archs) {
+        std::vector<std::string> args{"cmake", "-S", path_to_utf8(base / "consumer"), "-B", path_to_utf8(base / build), "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release", provider};
+        if (!archs.empty()) args.push_back("-DCMAKE_OSX_ARCHITECTURES=" + archs);
+        return run_process({args, env, base, base / (build + ".log")});
+    };
+    for (auto const& [build, archs] : {std::pair{"native", ""}, std::pair{"intel", "x86_64"}}) {
+        auto configured = configure(build, archs);
+        ASSERT_TRUE(configured && configured->success()) << read_file(base / (std::string{build} + ".log")).value_or("");
+        auto built = run_process({{"cmake", "--build", path_to_utf8(base / build)}, env, base, base / (std::string{build} + "-build.log")});
+        ASSERT_TRUE(built && built->success()) << read_file(base / (std::string{build} + "-build.log")).value_or("");
+        auto archs_of = run_process({{"/usr/bin/xcrun", "lipo", "-archs", path_to_utf8(base / build / "app")}, env, base, {}, true});
+        ASSERT_TRUE(archs_of) << archs_of.error().message;
+        EXPECT_EQ(archs_of->output, std::string{*archs ? archs : machine_arch} + "\n");
+    }
+    auto ran = run_process({{path_to_utf8(base / "native" / "app")}, env, base, {}, true});
+    ASSERT_TRUE(ran) << ran.error().message;
+    EXPECT_EQ(ran->code, 33);  // 10 + 2 + 20 + 1
+    // a universal build has no tree
+    auto universal = configure("universal", "arm64;x86_64");
+    ASSERT_TRUE(universal);
+    EXPECT_FALSE(universal->success());
+    EXPECT_NE(read_file(base / "universal.log").value_or("").find("are of one architecture each, not 'arm64;x86_64'"), std::string::npos)
+        << read_file(base / "universal.log").value_or("");
 }
 
 // A SwiftPM package delivered patched by its recipe (recipe-toml.md 12.1, otok-toml.md 4.6), which a

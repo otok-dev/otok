@@ -791,7 +791,9 @@ target_link_libraries(app PRIVATE Qt6::Widgets Qt6::Svg)
 other in `<output>/<group>/<tree>/`, as Qt's modules are installed into the prefix of qtbase: `Otok/Qt/x86_64/` holds
 qtbase and qtsvg. One path in the trees of two libraries is an error when the output is written, unless the files are
 the same. `<tree>` is the architecture, and on `linux` with both configurations `<arch>` holds `release` and
-`<arch>-debug` holds `debug`; on `windows` one tree holds both (`build-lua-api.md` 3.6). The license files of each library
+`<arch>-debug` holds `debug`; on `windows` one tree holds both (`build-lua-api.md` 3.6). On `apple`, a target of several
+platforms, it is `<platform>-<arch>` (`macosx-arm64`, `macosx-x86_64`), of one architecture each: a consumer builds for
+one, the one of `CMAKE_OSX_ARCHITECTURES` or else of `CMAKE_SYSTEM_PROCESSOR`, and the provider refuses several. The license files of each library
 are in `<output>/<group>/licenses/<library>/`. A tree is relocatable or the
 recipe is wrong: nothing of it names where it was built (`build-lua-api.md` 8). The group's directory is a library's
 directory of the output (4.1, 4.8): no library may have the group's name.

@@ -1470,9 +1470,15 @@ void recipe_reader::tree_rules(toml_table& root, recipe const& r)
     std::set<std::string> refused;
     for (std::string const& platform : r.platforms) {
         target_info const* target = target_of(platform);
-        if (target && !target->trees && refused.insert(target->name).second) {
+        if (!target) continue;
+        if (!target->trees && refused.insert(target->name).second) {
             root.error(root.position("platforms"), "the platform " + in_quotes(platform) + " is of the target '" + target->name
                 + "', which delivers no trees (recipe-toml.md 3.2)");
+        } else if (target->trees && !target->tree_platforms.empty() && std::ranges::find(target->tree_platforms, platform) == target->tree_platforms.end()) {
+            std::string on;
+            for (std::string const& p : target->tree_platforms) on += (on.empty() ? "" : ", ") + in_quotes(p);
+            root.error(root.position("platforms"), "the target '" + target->name + "' delivers trees on " + on + " alone, not on the platform "
+                + in_quotes(platform) + " (recipe-toml.md 3.2)");
         }
     }
 }

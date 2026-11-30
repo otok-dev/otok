@@ -322,8 +322,8 @@ std::string provider_text(std::vector<package_view> const& views, std::span<outp
               "    set(tree \"${_otok_arch}-debug\")\n"
               "  else()\n"
               "    list(JOIN trees \", \" trees)\n"
-              "    message(FATAL_ERROR \"otok: ${_otok_dir}/${group} has no tree for the architecture '${_otok_arch}' (it has ${trees}); add it to \"\n"
-              "      \"'architectures' of the target table in otok.toml\")\n"
+              "    message(FATAL_ERROR \"otok: ${_otok_dir}/${group} has no tree for '${_otok_arch}' (it has ${trees}); add its architecture to \"\n"
+              "      \"'architectures' (and its platform to 'platforms') of the target table in otok.toml\")\n"
               "  endif()\n"
               "  set(${out} \"${tree}\" PARENT_SCOPE)\n"
               "endfunction()\n";

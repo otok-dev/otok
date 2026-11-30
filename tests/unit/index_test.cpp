@@ -19,6 +19,7 @@
 #include "otok/index/index.hpp"
 #include "otok/index/view.hpp"
 #include "otok/target/apple/apple_target.hpp"
+#include "otok/target/linux/linux_target.hpp"
 #include "test_util.hpp"
 
 using namespace otok;
@@ -209,6 +210,29 @@ TEST(index_entry, writes_and_reads_an_entry)
     EXPECT_EQ(e->projection.resources[0].name, "data");
     ASSERT_EQ(e->projection.toolchains.size(), 1u);
     EXPECT_TRUE(e->projection.source.patches.empty());
+}
+
+// index.md 3: [tree] and [system], like consumer and tree-group, are the build's, read from the recipe tree
+TEST(index_entry, leaves_out_what_the_build_alone_reads)
+{
+    std::string const text =
+        "[recipe]\napi = 1\nlibrary = \"t\"\nname = \"t\"\nversion = \"1.0\"\nrevision = 1\nlicense = \"MIT\"\n"
+        "license-files = [\"LICENSE\"]\ndescription = \"T.\"\nconsumer = \"tree\"\ntree-group = \"T\"\n"
+        "linkage = [\"dynamic\"]\nindependent-copies = true\n"
+        "[source]\nurl = \"https://example.com/t.tar.gz\"\nsha256 = \"" + hex64 + "\"\n"
+        "[platforms]\nsupported = [\"linux\"]\nbuild-on = [\"linux/gcc\"]\n"
+        "[system]\npkg-config = [\"xcb\"]\npackages = { debian = [\"libxcb1-dev\"] }\n"
+        "[tree]\nlink = { libraries = [\"xcb\"] }\n";
+    target_info const* const linux_targets[] = {&target::linux::info()};
+    diagnostics d;
+    auto doc = toml_document::parse(text, "recipe.toml", d);
+    ASSERT_TRUE(doc.has_value()) << messages(d);
+    toml::table const p = recipe_projection(doc->table(), "p", linux_targets);
+    for (std::string_view key : {"tree", "system", "consumer", "tree-group", "independent-copies"}) EXPECT_FALSE(p.contains(key)) << key;
+    auto e = parse_index_entry(write_index_entry(p, test_recipe_source(), hex64, std::nullopt), "entry.toml", linux_targets, d,
+        index_reading::ci);
+    ASSERT_TRUE(e.has_value()) << messages(d);
+    EXPECT_EQ(e->projection.platforms, std::vector<std::string>{"linux"});
 }
 
 TEST(index_entry, needs_the_publication_keys)

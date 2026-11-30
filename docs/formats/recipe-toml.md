@@ -187,7 +187,8 @@ version = "= 6.12.0"
   library is an error, since its products would hold libraries the consumer gets only from the tree's own CMake.
 - On a target that builds both configurations of a tree in one slice (`windows`), a project asking for `debug` and
   `release` gets one slice of both (`build-lua-api.md` 3.6).
-- Trees exist on `linux` and `windows`: `[platforms] supported` with another target is an error for now.
+- Trees exist on `linux`, `windows` and the platform `macosx` of `apple`: `[platforms] supported` with another target or
+  another Apple platform is an error for now.
 
 `[tree]` holds what only a tree has:
 
@@ -908,7 +909,7 @@ refer to existing products and libraries, no dependency cycles, a product of hea
 `headers` or `defines`, `headers = false` only with libraries, `headers-slice = true` only with a product of headers only, an `alternatives` group named by two products or more and
 held twice by no product (11.2); `[cmake.<package>]` (11.4): package, target, component and variable names of their
 syntax, targets with `::` and not in `otok::`, braces and stars only in the last part of a target, one group of braces of two
-alternatives or more without repeats, not with a star, no target named twice in a package, no two packages differing only in case, products named that exist; at least one product unless `[tool]` is there or `consumer = "tree"`; a tree recipe (3.2) without `[[product]]`, `[cmake]`, `[apple]` or `headers-slice`, `tree-group` and `[tree]` only with it, `supported` of `linux` and `windows` only; `[system]` (3.3) only with `supported` of `linux`, its modules of pkg-config's names (no spaces or commas), `when` with `option` and `os` only, distributions `[a-z0-9._-]` with packages without repeats; `[tool] programs`
+alternatives or more without repeats, not with a star, no target named twice in a package, no two packages differing only in case, products named that exist; at least one product unless `[tool]` is there or `consumer = "tree"`; a tree recipe (3.2) without `[[product]]`, `[cmake]`, `[apple]` or `headers-slice`, `tree-group` and `[tree]` only with it, `supported` of `linux`, `windows` and `macosx` only; `[system]` (3.3) only with `supported` of `linux`, its modules of pkg-config's names (no spaces or commas), `when` with `option` and `os` only, distributions `[a-z0-9._-]` with packages without repeats; `[tool] programs`
 names without repeats; `default-recipe` of a toolchain without `targets` and not beside a tool dependency on the same library; referenced files (patches,
 wrappers, privacy manifest, license files of the recipe directory) exist; `license-files` paths are
 unique; directory limits (15).

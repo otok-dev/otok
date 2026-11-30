@@ -162,6 +162,11 @@ struct cmake_package
 
 std::string cmake_config(cmake_package const& package);
 
+// What the provider runs to name the tree a consumer builds for (otok-toml.md 4.13): `_otok_arch` set to
+// `<platform>-<arch>` of otok (`macosx-arm64`, `iossim-x86_64`), the architecture the one of CMAKE_OSX_ARCHITECTURES or,
+// without it, CMAKE_SYSTEM_PROCESSOR; several architectures are refused, a tree has one.
+std::string tree_detect();
+
 // The setting of Package.swift linking a system framework on the platforms of otok given (docs/PLAN.md decision 135):
 // `.linkedFramework("X")` on all of them, `.linkedFramework("X", .when(platforms: [.macOS]))` on some, empty on none.
 std::string linked_framework(std::string const& name, std::vector<std::string> const& platforms);

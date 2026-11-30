@@ -86,6 +86,8 @@ struct target_info
     bool many_configurations = false;
     // Whether it delivers libraries as their own installed trees (recipe-toml.md 3.2, otok-toml.md 4.13).
     bool trees = false;
+    // The platforms it delivers trees on; empty: all of them (Apple: `macosx` alone, docs/PLAN.md decision 156).
+    std::vector<std::string> tree_platforms{};
     // Whether a tree package of both configurations is built in one slice for both (build-lua-api.md 3.6): Qt's debug and
     // release libraries differ in name there, and one installation holds both.
     bool both_configurations = false;
@@ -113,6 +115,14 @@ struct target_info
     // (DESIGN 7.4), one message per problem.
     std::string publish_defaults;
     std::function<std::vector<std::string>(recipe const& r)> check_publishable;
+
+    // The name of a tree in the output (otok-toml.md 4.13): the architecture, after the platform on a target of several
+    // (`macosx-arm64`), `-debug` after it for a debug tree beside a release one.
+    std::string tree_name(std::string_view platform, std::string_view arch, bool debug) const
+    {
+        std::string const before = platforms.size() > 1 ? std::string{platform} + "-" : std::string{};
+        return before + std::string{arch} + (debug ? "-debug" : "");
+    }
 
     platform_info const* find_platform(std::string_view platform) const noexcept
     {

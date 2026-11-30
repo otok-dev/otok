@@ -771,6 +771,8 @@ public:
         return {};
     }
 
+    std::string consumer_arch_detect() const override { return detail::tree_detect(); }
+
     result<void> check_library(fs::path const& library, slice_spec const& slice) override
     {
         if (!found_ || !*found_) return fail("the Apple toolchain was not discovered");
@@ -1908,6 +1910,34 @@ std::optional<std::string> detail::cmake_slice_of(std::string_view identifier)
         slice += "-" + std::string{variant};
     }
     return slice;
+}
+
+std::string detail::tree_detect()
+{
+    return "    if(CMAKE_SYSTEM_NAME STREQUAL \"Darwin\")\n"
+           "      set(_otok_arch \"macosx\")\n"
+           "    elseif(CMAKE_SYSTEM_NAME MATCHES \"^(iOS|tvOS|watchOS|visionOS)$\")\n"
+           "      string(TOLOWER \"${CMAKE_SYSTEM_NAME}\" _otok_arch)\n"
+           "      string(REPLACE \"visionos\" \"xros\" _otok_arch \"${_otok_arch}\")\n"
+           "      string(TOLOWER \"${CMAKE_OSX_SYSROOT}\" _otok_sysroot)\n"
+           "      if(_otok_sysroot MATCHES \"simulator\")\n"
+           "        string(APPEND _otok_arch \"sim\")\n"
+           "      endif()\n"
+           "    else()\n"
+           "      message(FATAL_ERROR \"otok: ${_otok_dir} holds libraries for Apple's platforms, not for '${CMAKE_SYSTEM_NAME}'\")\n"
+           "    endif()\n"
+           "    if(CMAKE_OSX_ARCHITECTURES)\n"
+           "      list(LENGTH CMAKE_OSX_ARCHITECTURES _otok_count)\n"
+           "      if(_otok_count GREATER 1)\n"
+           "        message(FATAL_ERROR \"otok: the trees of ${_otok_dir} are of one architecture each, not '${CMAKE_OSX_ARCHITECTURES}': \"\n"
+           "          \"set CMAKE_OSX_ARCHITECTURES to one\")\n"
+           "      endif()\n"
+           "      string(APPEND _otok_arch \"-${CMAKE_OSX_ARCHITECTURES}\")\n"
+           "    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES \"^(arm64|aarch64)$\")\n"
+           "      string(APPEND _otok_arch \"-arm64\")\n"
+           "    else()\n"
+           "      string(APPEND _otok_arch \"-${CMAKE_SYSTEM_PROCESSOR}\")\n"
+           "    endif()\n";
 }
 
 std::string detail::cmake_config(cmake_package const& p)

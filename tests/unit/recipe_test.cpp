@@ -925,7 +925,9 @@ TEST(recipe, reads_trees)
     EXPECT_TRUE(with("tree-group = \"Qt\"\n", product_text).reports("'tree-group' in recipe is only for a recipe with consumer = \"tree\" (recipe-toml.md 3.2)"));
     EXPECT_TRUE(with("consumer = \"tree\"\ntree-group = \"Q t\"\n").reports("'Q t' in 'tree-group' in recipe is not a valid group name"));
     EXPECT_TRUE(with("consumer = \"tree\"\n", {}, platforms_text)
-                    .reports("the platform 'ios' is of the target 'apple', which delivers no trees (recipe-toml.md 3.2)"));
+                    .reports("the target 'apple' delivers trees on 'macosx' alone, not on the platform 'ios' (recipe-toml.md 3.2)"));
+    auto mac = with("consumer = \"tree\"\n", {}, "[platforms]\nsupported = [\"macosx\"]\nbuild-on = [\"macos/xcode\"]\n");
+    EXPECT_TRUE(mac.r.has_value()) << messages(mac.diags);
 }
 
 TEST(recipe, reads_products_that_exclude_each_other)

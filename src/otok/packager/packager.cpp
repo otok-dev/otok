@@ -266,22 +266,22 @@ namespace {
 // The name of a slice's tree in a package entry (otok-toml.md 4.13): its architecture, `-debug` after it for a debug slice
 // beside a release one of that architecture; one slice of both configurations (build-lua-api.md 3.6), the debug and the
 // release slice of one key, is one tree.
-std::string tree_name(built_slice const& s, std::span<built_slice const> slices)
+std::string tree_name(target_info const& target, built_slice const& s, std::span<built_slice const> slices)
 {
     bool const beside = s.spec.configuration == "debug" && std::ranges::any_of(slices, [&](built_slice const& o) {
-        return o.spec.arch == s.spec.arch && o.spec.configuration != "debug" && o.key != s.key;
+        return o.spec.platform == s.spec.platform && o.spec.arch == s.spec.arch && o.spec.configuration != "debug" && o.key != s.key;
     });
-    return s.spec.arch + (beside ? "-debug" : "");
+    return target.tree_name(s.spec.platform, s.spec.arch, beside);
 }
 
 // The package entry of a tree: each slice's tree as it was built, and its CMake packages (otok-toml.md 4.13).
-result<void> package_trees(std::span<built_slice const> slices, fs::path const& staging)
+result<void> package_trees(target_info const& target, std::span<built_slice const> slices, fs::path const& staging)
 {
     std::vector<tree_cmake_package> packages;
     std::set<std::string> copied;
     for (built_slice const& s : slices) {
         if (!s.output.tree) return fail("the slice " + slice_label(s.spec) + " has no tree");
-        std::string const name = tree_name(s, slices);
+        std::string const name = tree_name(target, s, slices);
         if (!copied.insert(name).second) continue;  // the slice of both configurations, given as each
         if (auto ok = copy_tree(*s.output.tree, staging / name); !ok) return fail("cannot copy the tree of " + slice_label(s.spec) + ": " + ok.error().message);
         auto found = cmake_packages_of_tree(staging / name);
@@ -389,7 +389,7 @@ result<std::vector<packaged>> package_all(resolution const& r, std::size_t confi
                     fs::create_directories(long_path(staging), ec);
                     if (ec) return fail("cannot create '" + slashed(staging) + "': " + ec.message());
                     if (rec.tree) {
-                        if (auto ok = package_trees(mine.slices, staging); !ok) return fail("packaging " + label + ": " + ok.error().message);
+                        if (auto ok = package_trees(target->info(), mine.slices, staging); !ok) return fail("packaging " + label + ": " + ok.error().message);
                     } else if (auto ok = target->make_package(mine, rec, pk.products, staging); !ok) {
                         return fail("packaging " + label + ": " + ok.error().message);
                     }
@@ -435,7 +435,7 @@ result<std::vector<packaged>> package_all(resolution const& r, std::size_t confi
             if (rec.tree) {
                 pk.tree_group = rec.tree_group;
                 for (built_slice const& s : mine.slices) {
-                    std::string name = tree_name(s, mine.slices);
+                    std::string name = tree_name(target->info(), s, mine.slices);
                     if (std::ranges::find(pk.trees, name) == pk.trees.end()) pk.trees.push_back(std::move(name));
                 }
                 pk.tree_packages = parse_tree_packages(read_file(pk.entry / cmake_tree_packages_file).value_or(""));
