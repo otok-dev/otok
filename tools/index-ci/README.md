@@ -54,8 +54,8 @@ them when creating the index, adjusting the name.
 
 The workflows take otok from the index's own release named `otok`, asset `otok-linux-x64`, never from a pull
 request. The release holds a Linux x86-64 build of otok that the maintainers have checked: the static binary of
-a release of otok (`otok-<version>-linux-x64.tar.gz`), which runs on any system; `check` and `view` run in a container of
-`ubuntu:26.04` for their other tools, `probe` on the runner itself, whose image has them (it waits for no `apt-get`).
+a release of otok (`otok-<version>-linux-x64.tar.gz`), which runs on any system; the workflows run on the runner itself, whose
+image has their other tools (git, curl, jq, ssh, zstd): no `apt-get`, whose mirrors are not always reachable.
 
 The repository's settings: Actions may write (the workflows ask for `contents: write` and
 `pull-requests: write` themselves); the labels `approved`, `ready-for-review` and `refused` exist; the default branch

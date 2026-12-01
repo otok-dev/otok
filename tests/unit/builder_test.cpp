@@ -1497,6 +1497,24 @@ TEST_F(builder_test, tool_dependencies_and_build_tools)
     EXPECT_EQ(entries(slices_of("a", "1.0")), 2u);  // build_tools and build
 }
 
+// a library with build_tools that is a dependency and a tool package for the same slice: their build_tools in work
+// directories of their own (cache.md 7.1; boost of an iOS project and of a tool built for the Mac, both macosx-arm64)
+TEST_F(builder_test, build_tools_of_a_library_and_its_tool_package)
+{
+    write_recipe("gen", "1.0",
+        "function build_tools(slice)\n"
+        "    assert((slice.source:find('-tool-tools', 1, true) ~= nil) == slice.is_tool, slice.source)\n"
+        "    otok.write(slice.prefix .. '/bin/own-tool', 'own')\nend\n"
+        + build_lua("gen", "    assert(otok.read(slice.tools.prefix .. '/bin/own-tool') == 'own')\n"));
+    write_recipe("a", "1.0", build_lua("a"), "[tool-deps.gen]\nversion = \">= 1\"\ndefault-recipe = \"p/gen\"\n");
+    write_recipe("b", "1.0", build_lua("b"));
+    project.write("otok.toml", manifest + "[deps.gen]\nrecipe = { path = \"recipes/gen\" }\n[tool-deps.gen]\nrecipe = { path = \"recipes/gen\" }\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_NE(err.str().find("building tool gen 1.0 (build_tools)"), std::string::npos) << err.str();
+    EXPECT_NE(err.str().find("building gen 1.0 (build_tools)"), std::string::npos) << err.str();
+    EXPECT_EQ(entries(slices_of("gen", "1.0")), 4u);  // build_tools and build, of each
+}
+
 TEST_F(builder_test, patches_and_resources)
 {
     if (!find_git(current_environment())) {

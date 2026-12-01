@@ -27,12 +27,9 @@ jobs:
     # other labels are not approvals; the workflow's own labels start no workflow
     if: ${{ github.event.action != 'labeled' || github.event.label.name == 'approved' }}
     runs-on: ubuntu-24.04
-    container: ubuntu:26.04  # the tools below; otok-linux-x64 is static and runs on any system
+    # on the runner itself: its image has git, curl, jq and ssh, and otok-linux-x64 is static; no apt-get, whose mirrors
+    # (security.ubuntu.com) failed the check now and then
     steps:
-      - name: Tools
-        run: |
-          apt-get update -qq
-          apt-get install -y -qq git ca-certificates curl jq openssh-client > /dev/null
       - name: Drop an earlier approval
         # an approval is of what was approved: a changed pull request is approved again
         if: ${{ github.event.action == 'synchronize' }}

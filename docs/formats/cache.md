@@ -203,7 +203,9 @@ directories of builds (7.1) are shared.
 
 A slice is built in `tmp/<process>/build/<n>/<library>-<slice>/` (`<n>` a number per builder of the process, as the
 sessions of 7 build at once; `-debug` for the `debug` configuration,
-`-tool` for a tool package, `-tools` for `build_tools`), which holds `source/` (a fresh copy of the source with resources placed at their
+`-tool` for a tool package, then `-tools` for `build_tools`: `-tool-tools` for those of a tool package; `-` and the first 8
+hexadecimal digits of the slice key's hash added when another slice of the builder, with another key, has the name already),
+which holds `source/` (a fresh copy of the source with resources placed at their
 `dest` and patches applied), `build/`, `prefix/`, `home/` and `tmp/` (`HOME` and `TMPDIR` of the
 build's processes), `toolchain.cmake` and `build.log`; with the sandbox of Windows also `sandbox.log` (what the
 AppContainer was refused) and, for a recipe of a path outside the cache, `recipe/`, its copy (`slice.recipe`; the

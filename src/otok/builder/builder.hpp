@@ -386,6 +386,7 @@ private:
     std::map<std::string, dependency_key> planned_;     // slice id → its key, planned before the build (cache.md 12.2)
     std::map<std::string, std::string> source_hashes_;  // package key → the tree hash of its local source, once
     std::set<std::string> fetched_;                     // package keys whose inputs settings_.fetch gave
+    std::map<std::string, std::string> work_names_;     // work directory name → the key hash first building there
     std::mutex fetch_mutex_;
     std::mutex push_mutex_;
     std::vector<std::thread> pushes_;                   // uploads under way, joined when the build ends

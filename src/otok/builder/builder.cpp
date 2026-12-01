@@ -2114,7 +2114,7 @@ result<builder::slice_plan> builder::plan_slice(resolved_package const& p, bool 
     }
     add_defines(plan.defines, plan.inherited);
     plan.entry = cache_.root() / "builds" / p.library / (rec.version->str() + "-r" + std::to_string(rec.revision)) / "slices" / plan.hex.substr(0, 32);
-    plan.work_name = p.library + "-" + slice_name(spec) + (spec.both ? "-both" : spec.configuration == "debug" ? "-debug" : "") + (building_tools ? "-tools" : tool ? "-tool" : "");
+    plan.work_name = p.library + "-" + slice_name(spec) + (spec.both ? "-both" : spec.configuration == "debug" ? "-debug" : "") + (tool ? "-tool" : "") + (building_tools ? "-tools" : "");
     // a dev slice: built every time in its work directory, kept in dev/, which is its entry (otok-dev-toml.md 4)
     if (plan.dev) plan.entry = cache_.root() / "dev" / cache_store::project_key(project_dir_) / plan.work_name;
     return plan;
@@ -2180,6 +2180,14 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
     std::string const& text = plan.text;
     std::string const& hex = plan.hex;
     bool const dev = plan.dev;
+    // one work directory per key: a name another slice of this builder holds (tool packages of one library in two versions)
+    // takes the start of the key's hash (cache.md 7.1)
+    if (!plan.dev) {
+        std::lock_guard lock{mutex_};
+        if (auto const [it, added] = work_names_.try_emplace(plan.work_name, plan.hex); !added && it->second != plan.hex) {
+            plan.work_name += "-" + plan.hex.substr(0, 8);
+        }
+    }
     std::string const& work_name = plan.work_name;
     // whether this slice needs a toolchain: one the check found for the package may be for some architectures or
     // environments only (recipe-toml.md 9.1)
