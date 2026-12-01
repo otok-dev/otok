@@ -369,6 +369,8 @@ end
         std::string::npos)
         << read_file(base / "build" / "otok-user-config.jam").value_or("?");
     EXPECT_EQ(specs[0].argv[3], "-j4");
+    // MAKEFLAGS stays: the builder fills the slice's jobserver only for a command with its clients
+    EXPECT_EQ(specs[0].env.at("MAKEFLAGS"), "--jobserver-auth=fifo:/tmp/x");
 
     // msvc: the command stays cl.exe, which msvc.jam finds vcvarsall.bat by; the launcher goes before <compiler>
     specs.clear();

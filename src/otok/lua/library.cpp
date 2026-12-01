@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <tuple>
@@ -705,8 +706,14 @@ int otok_b2(lua_State* L)
     // b2 has no jobserver: "-j8"; with the launcher, which takes the tokens of the slice's jobserver, all of slice.jobs,
     // else the jobs the slice may hold (docs/PLAN.md decision 61)
     std::string jobs;
+    std::optional<std::string> const makeflags = o.env.contains("MAKEFLAGS") ? std::optional{o.env.at("MAKEFLAGS")} : std::nullopt;
     for (std::string const& f : parallel_flags(e, o, std::nullopt, "", "-j")) jobs += f;
-    if (command.find("jobserver-exec") != std::string::npos) jobs = "-j" + std::to_string(e.slice.jobs);
+    if (!launched.empty()) {
+        jobs = "-j" + std::to_string(e.slice.jobs);
+        // the launchers are the jobserver's clients: MAKEFLAGS stays, which tells the builder to fill the slice's
+        // jobserver while b2 runs; without it the launchers had only the slice's own token, one compilation at a time
+        o.env["MAKEFLAGS"] = *makeflags;
+    }
     std::vector<std::string> argv{*program, "--user-config=" + script_path(file), "--ignore-site-config", jobs,
         "--build-dir=" + script_path(e.slice.build / "b2"), "--prefix=" + script_path(e.slice.prefix), "--stagedir=" + script_path(e.slice.prefix),
         "toolset=" + toolset + "-" + e.slice.b2_version, std::string{"variant="} + (e.slice.configuration == "debug" ? "debug" : "release"),
