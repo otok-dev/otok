@@ -16,3 +16,7 @@ configurations, run by consumers of both) and `zlib-lz4` (zlib from its release 
 
 `consumer/otok-package.toml` is the example of `docs/formats/otok-toml.md` 4.11, the file naming the files of a library's
 directory in the outputs of `windows`, `linux` and `android`.
+
+`xz/` holds xz files for the compressed text of recipes (`recipe-toml.md` 15, `docs/PLAN.md` decision 157), made with
+Python's `lzma`: `text.txt.xz` (three lines of UTF-8 text), `binary.xz` (`a`, NUL, `b`), `large.txt.xz` (9 MiB of text),
+`over.txt.xz` (16 MiB and one byte), `damaged.txt.xz` (cut short) and `plain.txt.xz` (not compressed).

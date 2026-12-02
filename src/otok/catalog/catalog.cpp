@@ -30,8 +30,10 @@
 #include "otok/core/diagnostics.hpp"
 #include "otok/core/sha256.hpp"
 #include "otok/core/tree_hash.hpp"
+#include "otok/fetch/archive.hpp"
 #include "otok/index/index.hpp"
 #include "otok/recipe/recipe.hpp"
+#include "otok/recipe/recipe_tree.hpp"
 
 namespace otok {
 
@@ -168,25 +170,8 @@ std::string value_text(toml::node const& n)
     return inline_toml(n);
 }
 
-// Valid UTF-8 without NUL: shown as text; other files as their hash.
-bool is_text(std::string_view s)
-{
-    for (std::size_t i = 0; i < s.size();) {
-        unsigned char const c = static_cast<unsigned char>(s[i]);
-        if (c == 0) return false;
-        if (c < 0x80) {
-            ++i;
-            continue;
-        }
-        std::size_t const more = (c & 0xe0) == 0xc0 ? 1 : (c & 0xf0) == 0xe0 ? 2 : (c & 0xf8) == 0xf0 ? 3 : 0;
-        if (more == 0 || s.size() - i <= more) return false;
-        for (std::size_t k = 1; k <= more; ++k) {
-            if ((static_cast<unsigned char>(s[i + k]) & 0xc0) != 0x80) return false;
-        }
-        i += more + 1;
-    }
-    return true;
-}
+// The largest unpacked `*.xz` file of a recipe shown on its page; a larger one is reached through its raw link.
+constexpr std::size_t inline_compressed_bytes = 256 * 1024;
 
 // `https://github.com/<owner>/<repository>` of a GitHub URL, without `.git`; empty for other hosts.
 std::string github_repository(std::string url)
@@ -394,9 +379,19 @@ private:
             item["size"] = f.size;
             item["sha256"] = f.sha256;
             item["file"] = "files/" + f.sha256 + ".txt";
+            // compressed text shown unpacked (recipe-toml.md 15); files/<sha256>.txt holds the text, the hash is of the file
+            bool const compressed = is_compressed_recipe_file(f.path);
+            if (compressed) {
+                auto unpacked = decompress_xz(*contents, recipe_tree_max_unpacked_bytes);
+                if (unpacked) contents = std::move(*unpacked);
+            }
             bool const text = is_text(*contents);
-            item["text"] = text ? *contents : std::string{};
+            bool const shown = text && (!compressed || contents->size() <= inline_compressed_bytes);
+            item["text"] = shown ? *contents : std::string{};
             item["binary"] = !text;
+            item["compressed"] = compressed && text;
+            item["shown"] = shown;
+            item["unpacked_size"] = contents->size();
             tree.shas[f.path] = f.sha256;
             files_["files/" + f.sha256 + ".txt"] = std::move(*contents);
             tree.files.push_back(std::move(item));

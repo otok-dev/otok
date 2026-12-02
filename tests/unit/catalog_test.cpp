@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,20 @@ std::string const old_patch = "--- a\n+++ b\n";
 std::string const old_patch_sha256 = "6e53bf2ad8f234c60294a05a013874a211fe3c03653f48df43ac4ec085ab9a24";
 std::string const new_patch = "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+<y>\n";
 std::string const new_patch_sha256 = "25654b67fdcf3ee5738e6aa454ee5806818b70209feef76e977bdd9506a94afe";
+// the xz fixtures of tests/data/xz (recipe-toml.md 15)
+std::string const text_xz_sha256 = "26da710e539d36d5332e0e9cce6b348f450ff53f535c4921c39fcb68b3f0079e";
+std::string const large_xz_sha256 = "85c1b93c8180f308bd14393523550629e5e06d59345d8b40649ea6607fa4e8b2";
+
+std::string xz_fixture(std::string const& name)
+{
+    return read_file(path_from_utf8(OTOK_TEST_DATA_DIR "/xz/" + name)).value_or("");
+}
+
+std::uintmax_t file_size_of(std::filesystem::path const& file)
+{
+    std::error_code ec;
+    return std::filesystem::file_size(file, ec);
+}
 
 std::string a_recipe(std::string const& version, std::string const& description, std::string const& source_sha256)
 {
@@ -99,6 +115,9 @@ TEST(catalog, generates_the_site_of_a_checkout)
     dir.write("recipes/otok/recipe.toml", a_recipe("1.0", "Old.", hex64));
     dir.write("recipes/otok/fix.patch", old_patch);
     dir.write("recipes/otok/PrivacyInfo.xcprivacy", privacy_manifest);
+    // compressed text (recipe-toml.md 15): a small file shown unpacked, a large one by its sizes
+    dir.write("recipes/otok/gen.c.xz", xz_fixture("text.txt.xz"));
+    dir.write("recipes/otok/large.c.xz", xz_fixture("large.txt.xz"));
     git_in(*git, repo, {"init", "-q"});
     git_in(*git, repo, {"add", "."});
     git_in(*git, repo, {"commit", "-q", "-m", "1.0"});
@@ -135,8 +154,8 @@ TEST(catalog, generates_the_site_of_a_checkout)
     ASSERT_EQ(written->unavailable.size(), 1u);
     EXPECT_TRUE(has(written->unavailable[0], "cannot fetch the recipe p/b-recipe 2.0 (r1, native)")) << written->unavailable[0];
     // front, search.json, the feed, /libraries/ and 3 libraries, advisories, 2 recipes with entries.json, 3 entries;
-    // 5 contents of recipe files; 6 assets
-    EXPECT_EQ(written->files.written, 26u);
+    // 7 contents of recipe files; 6 assets
+    EXPECT_EQ(written->files.written, 28u);
     EXPECT_EQ(written->files.removed, 1u);
     EXPECT_FALSE(std::filesystem::exists(out / "recipes" / "p" / "gone"));
     EXPECT_TRUE(std::filesystem::exists(out / "robots.txt"));
@@ -151,6 +170,9 @@ TEST(catalog, generates_the_site_of_a_checkout)
     // the recipe files by content
     EXPECT_EQ(read_file(out / "files" / (old_patch_sha256 + ".txt")).value_or("?"), old_patch);
     EXPECT_EQ(read_file(out / "files" / (new_patch_sha256 + ".txt")).value_or("?"), new_patch);
+    std::string const line = "generated text: \xC3\xA9\n";
+    EXPECT_EQ(read_file(out / "files" / (text_xz_sha256 + ".txt")).value_or("?"), line + line + line);
+    EXPECT_EQ(file_size_of(out / "files" / (large_xz_sha256 + ".txt")), 9u * 1024 * 1024 + 1);
 
     std::string const front = read_file(out / "index.html").value_or("");
     EXPECT_TRUE(has(front, "<title>Test index · Test index</title>")) << front;
@@ -192,6 +214,12 @@ TEST(catalog, generates_the_site_of_a_checkout)
 
     std::string const newer = read_file(out / "recipes" / "p" / "a-recipe" / "apple" / "1.1-r1" / "index.html").value_or("");
     EXPECT_TRUE(has(newer, "<pre><code>--- a\n+++ b\n@@ -1 +1 @@\n-x\n+&lt;y&gt;\n</code></pre>")) << newer;
+    EXPECT_TRUE(has(newer, "<summary><code>gen.c.xz</code> <span class=\"meta\">88 bytes · <a href=\"../../../../../files/" + text_xz_sha256
+        + ".txt\">raw</a></span></summary>\n<p class=\"meta\">Text compressed with xz, shown unpacked (57 bytes).</p>\n"
+        "<pre><code>generated text: \xC3\xA9\n")) << newer;
+    EXPECT_TRUE(has(newer, "<summary><code>large.c.xz</code> <span class=\"meta\">1504 bytes · <a href=\"../../../../../files/" + large_xz_sha256
+        + ".txt\">raw</a></span></summary>\n<p class=\"meta\">Text compressed with xz, 9437185 bytes unpacked: too large to show here; "
+        "the raw link gives the text.</p>")) << newer;
     EXPECT_TRUE(has(newer, "<a href=\"../../../../../files/" + new_patch_sha256 + ".txt\">raw</a>")) << newer;
     EXPECT_TRUE(has(newer, "<dt>Previous</dt><dd><a href=\"../../apple/1.0-r1/\">1.0 (r1, apple)</a></dd>")) << newer;
     EXPECT_TRUE(has(newer, "<tr><th>source.sha256</th><td><code>" + other64 + "</code></td></tr>")) << newer;
@@ -202,7 +230,7 @@ TEST(catalog, generates_the_site_of_a_checkout)
     EXPECT_FALSE(has(newer, "<tr class=\"changed\"><th>description</th>")) << newer;
     EXPECT_TRUE(has(newer, "<div id=\"diff\" data-root=\"../../../../../\" data-entries=\"../../entries.json\" data-current=\"apple/1.1-r1\" data-base=\"apple/1.0-r1\">")) << newer;
     EXPECT_TRUE(has(newer, "<li><code>fix.patch</code> <span class=\"meta\">changed</span></li>\n"
-        "<li><code>recipe.toml</code> <span class=\"meta\">changed</span></li>\n</ul>\n<p class=\"meta\">1 file is the same as in 1.0 (r1, apple).</p>"))
+        "<li><code>recipe.toml</code> <span class=\"meta\">changed</span></li>\n</ul>\n<p class=\"meta\">3 files are the same as in 1.0 (r1, apple).</p>"))
         << newer;
     EXPECT_TRUE(has(newer, "<script src=\"../../../../../" + versioned("diff.min.js") + "\"></script>")) << newer;
     EXPECT_TRUE(has(newer, "<dt>Published</dt><dd>2026-10-26</dd>")) << newer;
@@ -234,7 +262,7 @@ TEST(catalog, generates_the_site_of_a_checkout)
     ASSERT_TRUE(again.has_value()) << again.error().message;
     EXPECT_EQ(again->files.written, 0u);
     EXPECT_EQ(again->files.removed, 0u);
-    EXPECT_EQ(again->files.unchanged, 26u);
+    EXPECT_EQ(again->files.unchanged, 28u);
 }
 
 TEST(catalog, lists_the_versions_published_last_of_each_target)

@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -20,6 +22,7 @@
 #include "otok/core/binary.hpp"
 #include "otok/core/fs.hpp"
 #include "otok/core/virtual_drives.hpp"
+#include "otok/fetch/archive.hpp"
 
 namespace otok::lua_detail {
 
@@ -909,6 +912,25 @@ int otok_write(lua_State* L)
     return 0;
 }
 
+// The text of an xz file (a `*.xz` file of the recipe, recipe-toml.md 15) written unless the target holds it already.
+int otok_decompress(lua_State* L)
+{
+    fs::path const from = path_arg(L, 1, "otok.decompress", access::read);
+    fs::path const to = path_arg(L, 2, "otok.decompress", access::write);
+    auto data = read_file(from);
+    if (!data) raise(L, "otok.decompress: " + data.error().message);
+    // no limit of its own: the recipe's files are limited when published, and a resource is the build's to unpack
+    auto text = decompress_xz(*data, std::numeric_limits<std::uint64_t>::max());
+    if (!text) raise(L, "otok.decompress: '" + script_path(from) + "': " + text.error().message);
+    if (holds(to, *text)) return 0;
+    fs::create_directories(to.parent_path());
+    std::ofstream out{to, std::ios::binary | std::ios::trunc};
+    out.write(text->data(), static_cast<std::streamsize>(text->size()));
+    out.close();
+    if (!out) raise(L, "otok.decompress: cannot write '" + script_path(to) + "'");
+    return 0;
+}
+
 // A file copied unless the target holds its contents already.
 void copy_file_unless_same(fs::path const& from, fs::path const& to)
 {
@@ -1150,6 +1172,7 @@ void open_otok_library(lua_State* L, script_env& env)
         {"read", guarded<otok_read>},
         {"write", guarded<otok_write>},
         {"copy", guarded<otok_copy>},
+        {"decompress", guarded<otok_decompress>},
         {"move", guarded<otok_move>},
         {"remove", guarded<otok_remove>},
         {"mkdir", guarded<otok_mkdir>},

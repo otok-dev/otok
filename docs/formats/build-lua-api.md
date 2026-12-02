@@ -450,6 +450,7 @@ file (`otok.cmake_toolchain()`) and meson machine file (`otok.meson_cross_file()
 | `otok.read(path)` | File contents as a string. |
 | `otok.write(path, text)` | Creates or replaces a file, creating parent directories; a file that already has the text is left as it is, its modification time too (`otok-dev-toml.md` 4). |
 | `otok.copy(from, to)` | Copies a file or a directory tree; a file that already has the contents is left as it is, its modification time too. |
+| `otok.decompress(from, to)` | Unpacks the xz-compressed file `from` (a `*.xz` file of the recipe, `recipe-toml.md` 15, or another readable one) into the file `to`, creating parent directories; a file that already has the contents is left as it is, its modification time too. A file that is not xz data is an error. |
 | `otok.move(from, to)` | Moves a file or directory. |
 | `otok.remove(path)` | Removes a file or a directory tree; not `slice.source`, `slice.build` or `slice.prefix` themselves. |
 | `otok.mkdir(path)` | Creates a directory and its parents. |

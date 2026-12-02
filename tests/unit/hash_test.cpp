@@ -232,6 +232,74 @@ TEST(recipe_tree, reports_size_and_count)
     EXPECT_NE(all.find("at most 1 MiB is allowed"), std::string::npos) << all;
 }
 
+namespace {
+
+std::string xz_fixture(std::string const& name)
+{
+    return read_file(path_from_utf8(OTOK_TEST_DATA_DIR "/xz/" + name)).value_or("");
+}
+
+std::string recipe_tree_messages(test::temp_dir const& dir)
+{
+    auto files = list_tree(dir.path());
+    if (!files) return files.error().message;
+    diagnostics d;
+    check_recipe_tree(dir.path(), *files, severity::error, d);
+    return messages(d);
+}
+
+}
+
+// recipe-toml.md 15: a `*.xz` file holds compressed text, checked unpacked
+TEST(recipe_tree, accepts_compressed_text)
+{
+    test::temp_dir dir;
+    dir.write("recipe.toml", "[recipe]\n");
+    dir.write("generated/deepfreeze.c.xz", xz_fixture("text.txt.xz"));
+    dir.write("large.txt.xz", xz_fixture("large.txt.xz"));
+    EXPECT_EQ(recipe_tree_messages(dir), "");
+}
+
+TEST(recipe_tree, refuses_compressed_binary_data)
+{
+    test::temp_dir dir;
+    dir.write("tool.exe.xz", xz_fixture("binary.xz"));
+    std::string const all = recipe_tree_messages(dir);
+    EXPECT_NE(all.find("tool.exe.xz: error: a recipe holds only UTF-8 text"), std::string::npos) << all;
+}
+
+TEST(recipe_tree, refuses_xz_files_that_are_not_xz)
+{
+    test::temp_dir dir;
+    dir.write("plain.txt.xz", xz_fixture("plain.txt.xz"));
+    dir.write("damaged.txt.xz", xz_fixture("damaged.txt.xz"));
+    std::string const all = recipe_tree_messages(dir);
+    EXPECT_NE(all.find("plain.txt.xz: error: a recipe file named '*.xz' holds text compressed with xz: the data is not xz"),
+        std::string::npos) << all;
+    EXPECT_NE(all.find("damaged.txt.xz: error: a recipe file named '*.xz' holds text compressed with xz: the xz data is damaged"),
+        std::string::npos) << all;
+}
+
+TEST(recipe_tree, limits_unpacked_text)
+{
+    // one file over 16 MiB
+    test::temp_dir one;
+    one.write("over.txt.xz", xz_fixture("over.txt.xz"));
+    std::string all = recipe_tree_messages(one);
+    EXPECT_NE(all.find("over.txt.xz: error: a recipe file named '*.xz' holds text compressed with xz: the xz data unpacks to more "
+        "than 16777216 bytes"), std::string::npos) << all;
+    // two of 9 MiB each, reported once
+    test::temp_dir two;
+    two.write("a.txt.xz", xz_fixture("large.txt.xz"));
+    two.write("b.txt.xz", xz_fixture("large.txt.xz"));
+    two.write("c.txt.xz", xz_fixture("large.txt.xz"));
+    all = recipe_tree_messages(two);
+    std::string const message = "the '*.xz' files of the recipe directory unpack to more than 16 MiB";
+    auto const first = all.find(message);
+    EXPECT_NE(first, std::string::npos) << all;
+    EXPECT_EQ(all.find(message, first + 1), std::string::npos) << all;
+}
+
 TEST(recipe_tree, utf8_validation)
 {
     EXPECT_TRUE(is_text("plain"));

@@ -7,6 +7,7 @@
 #include <map>
 
 #include "otok/core/fs.hpp"
+#include "otok/fetch/archive.hpp"
 
 namespace otok {
 
@@ -29,6 +30,11 @@ std::string ascii_lower(std::string_view s)
     return out;
 }
 
+}
+
+bool is_compressed_recipe_file(std::string_view path) noexcept
+{
+    return path.ends_with(".xz");
 }
 
 bool is_text(std::string_view bytes) noexcept
@@ -79,6 +85,7 @@ void check_recipe_tree(std::filesystem::path const& dir, std::vector<tree_file> 
     }
 
     std::map<std::string, std::string, std::less<>> lowered;
+    std::uint64_t unpacked_total = 0;
     for (tree_file const& f : files) {
         std::size_t start = 0;
         for (std::size_t i = 0; i <= f.path.size(); ++i) {
@@ -96,6 +103,20 @@ void check_recipe_tree(std::filesystem::path const& dir, std::vector<tree_file> 
         // only read what the size limit allows; a larger tree has already been reported
         if (total <= recipe_tree_max_bytes) {
             auto content = read_file(dir / path_from_utf8(f.path));
+            if (content && is_compressed_recipe_file(f.path)) {
+                if (unpacked_total > recipe_tree_max_unpacked_bytes) continue;  // reported once
+                auto unpacked = decompress_xz(*content, recipe_tree_max_unpacked_bytes);
+                if (!unpacked) {
+                    report(f.path, "a recipe file named '*.xz' holds text compressed with xz: " + unpacked.error().message);
+                    continue;
+                }
+                unpacked_total += unpacked->size();
+                if (unpacked_total > recipe_tree_max_unpacked_bytes) {
+                    report({}, "the '*.xz' files of the recipe directory unpack to more than 16 MiB");
+                    continue;
+                }
+                content = std::move(*unpacked);
+            }
             if (!content) {
                 report(f.path, content.error().message);
             } else if (!is_text(*content)) {

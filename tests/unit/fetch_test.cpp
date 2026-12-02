@@ -349,6 +349,34 @@ TEST(archive, relative_file_links_are_copied_with_the_tree)
 }
 
 // a private index on GitHub read with the token of the publication (base64 of perl's MIME::Base64)
+// The compressed text of recipes (recipe-toml.md 15); the fixtures are made by Python's lzma (tests/data/README.md)
+TEST(archive, decompresses_xz)
+{
+    auto const fixture = [](std::string const& name) { return read_file(path_from_utf8(OTOK_TEST_DATA_DIR "/xz/" + name)).value_or(""); };
+    std::string const line = "generated text: \xC3\xA9\n";
+    auto text = decompress_xz(fixture("text.txt.xz"), 1024);
+    ASSERT_TRUE(text) << text.error().message;
+    EXPECT_EQ(*text, line + line + line);
+    auto exact = decompress_xz(fixture("text.txt.xz"), 3 * line.size());
+    EXPECT_TRUE(exact) << exact.error().message;
+    auto large = decompress_xz(fixture("large.txt.xz"), 16 * 1024 * 1024);
+    ASSERT_TRUE(large) << large.error().message;
+    EXPECT_EQ(large->size(), 9u * 1024 * 1024 + 1);
+
+    auto over = decompress_xz(fixture("text.txt.xz"), 3 * line.size() - 1);
+    ASSERT_FALSE(over);
+    EXPECT_EQ(over.error().message, "the xz data unpacks to more than " + std::to_string(3 * line.size() - 1) + " bytes");
+    auto plain = decompress_xz(fixture("plain.txt.xz"), 1024);
+    ASSERT_FALSE(plain);
+    EXPECT_TRUE(plain.error().message.starts_with("the data is not xz")) << plain.error().message;
+    auto empty = decompress_xz("", 1024);
+    ASSERT_FALSE(empty);
+    EXPECT_TRUE(empty.error().message.starts_with("the data is not xz")) << empty.error().message;
+    auto damaged = decompress_xz(fixture("damaged.txt.xz"), 1024 * 1024);
+    ASSERT_FALSE(damaged);
+    EXPECT_TRUE(damaged.error().message.starts_with("the xz data is damaged")) << damaged.error().message;
+}
+
 TEST(git, gives_the_token_for_one_repository)
 {
     EXPECT_TRUE(git_token_env("https://github.com/o/index", "", {}).empty());  // a public index needs none

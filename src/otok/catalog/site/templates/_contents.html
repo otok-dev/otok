@@ -58,7 +58,12 @@
 <summary><code>{{ f.path }}</code> <span class="meta">{{ f.size }} bytes · <a href="{{ root }}{{ f.file }}">raw</a></span></summary>
 {% if f.binary %}
 <p class="meta">Binary file, SHA-256 <code>{{ f.sha256 }}</code></p>
+{% else if not f.shown %}
+<p class="meta">Text compressed with xz, {{ f.unpacked_size }} bytes unpacked: too large to show here; the raw link gives the text.</p>
 {% else %}
+{% if f.compressed %}
+<p class="meta">Text compressed with xz, shown unpacked ({{ f.unpacked_size }} bytes).</p>
+{% endif %}
 <pre><code>{{ f.text }}</code></pre>
 {% endif %}
 </details>

@@ -4,6 +4,7 @@
 #include "otok/fetch/archive.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -277,6 +278,37 @@ result<archive_written> write_tree_archive(std::filesystem::path const& root, st
     std::uintmax_t const bytes = fs::file_size(long_path(archive_file), ec);
     if (ec) return fail("cannot read '" + display + "': " + ec.message());
     return archive_written{*hash, bytes};
+}
+
+result<std::string> decompress_xz(std::string_view data, std::uint64_t limit)
+{
+    // libarchive's raw format reads one stream of data through the filters; with none matching it would pass the bytes
+    // as they are, so the filter it chose is checked
+    std::unique_ptr<archive, read_deleter> in{archive_read_new()};
+    archive_read_support_filter_xz(in.get());
+    archive_read_support_format_raw(in.get());
+    // xz data by its magic bytes; what libarchive cannot read after them is damaged
+    if (!data.starts_with(std::string_view{"\xFD" "7zXZ\0", 6})) return fail("the data is not xz");
+    auto const damaged = [&] {
+        char const* why = archive_error_string(in.get());
+        return fail(std::string{"the xz data is damaged"} + (why ? std::string{": "} + why : std::string{}));
+    };
+    if (archive_read_open_memory(in.get(), data.data(), data.size()) != ARCHIVE_OK) return damaged();
+    if (archive_filter_code(in.get(), 0) != ARCHIVE_FILTER_XZ) return fail("the data is not xz");
+    archive_entry* entry = nullptr;
+    if (archive_read_next_header(in.get(), &entry) != ARCHIVE_OK) return damaged();
+    std::string out;
+    std::array<char, 64 * 1024> buffer;
+    for (;;) {
+        la_ssize_t const got = archive_read_data(in.get(), buffer.data(), buffer.size());
+        if (got < 0) return damaged();
+        if (got == 0) break;
+        if (out.size() + static_cast<std::uint64_t>(got) > limit) {
+            return fail("the xz data unpacks to more than " + std::to_string(limit) + " bytes");
+        }
+        out.append(buffer.data(), static_cast<std::size_t>(got));
+    }
+    return out;
 }
 
 }

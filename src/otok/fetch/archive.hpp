@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "otok/core/error.hpp"
 
@@ -25,6 +26,10 @@ enum class top_level
 // File times and the executable bit are kept. On failure nothing is left at `destination`.
 result<void> extract_archive(std::filesystem::path const& archive_file, std::filesystem::path const& destination,
     top_level root = top_level::strip_single);
+
+// The contents of xz data (the `*.xz` files of recipes, recipe-toml.md 15): an error for data that is not xz, for damaged data
+// and for contents larger than `limit` bytes, which keeps a small file from unpacking into gigabytes.
+result<std::string> decompress_xz(std::string_view data, std::uint64_t limit);
 
 // The time of every entry of the archives otok writes: 2000-01-01T00:00:00Z (cache.md 12.1).
 inline constexpr std::int64_t archive_time = 946684800;

@@ -877,10 +877,16 @@ What a recipe directory holds is text: `recipe.toml`, `build.lua`, patches, wrap
 (11, `apple.wrappers`), a privacy manifest, a hand-written module map, build files for a library without a
 usable build system (`CMakeLists.txt`, `Makefile`), helper scripts run through `otok.run`, a README.
 
+A file whose name ends in `.xz` is text compressed with xz: a generated source or another large text the build
+unpacks with `otok.decompress` (`build-lua-api.md` 6.3), such as CPython's `deepfreeze.c`, which Python's Windows
+build would generate with a Python of the build machine. Nothing else of otok reads it compressed: `recipe.toml`,
+`build.lua`, patches and the files the recipe names are never compressed.
+
 Limits, checked by `otok publish` and index CI (warnings for local and git recipes):
 
-- every file is UTF-8 text without NUL bytes;
-- at most 1 MiB in total and at most 256 files;
+- every file is UTF-8 text without NUL bytes; a `*.xz` file is xz data whose unpacked contents are;
+- at most 1 MiB in total, `*.xz` files counted as they are, and at most 256 files; the unpacked contents of the
+  `*.xz` files at most 16 MiB in total;
 - no symbolic links; file modes are not significant;
 - path components of `[A-Za-z0-9._+-]`, not starting with `-`, and no two paths that differ only in
   case, so a recipe checks out identically on every host (`recipe-hash.md` 3).
@@ -889,7 +895,8 @@ Binary data belongs to the library, never to the recipe: it comes with the sourc
 `[[resource]]` with a URL and a hash. A library that has to be patched with binary data before
 building is forked, the data is committed to the fork, and a text recipe builds the fork. This keeps
 every recipe readable on the catalog page (common 1.6) and closes the gap of a prebuilt
-library shipped inside a recipe and copied into `slice.prefix`.
+library shipped inside a recipe and copied into `slice.prefix`. A `*.xz` file keeps both: its unpacked text is
+checked as any other file, and the catalog shows it unpacked.
 
 All of these files, and only these, are covered by `recipe-sha256` (`recipe-hash.md`).
 

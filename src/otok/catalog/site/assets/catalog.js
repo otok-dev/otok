@@ -125,6 +125,7 @@
       return texts.get(sha);
     };
 
+    const largestDiffed = 1024 * 1024;
     const render = function (base, self, out) {
       out.replaceChildren(el('p', 'meta', 'Loading the files…'));
       const paths = Array.from(new Set(Object.keys(base.files).concat(Object.keys(self.files)))).sort();
@@ -133,10 +134,12 @@
         const to = self.files[path];
         if (from === to) return null;
         return Promise.all([from ? text(from) : '', to ? text(to) : '']).then(function (pair) {
+          // a large text (a generated source, compressed in the recipe) is not compared: it would hold the page
+          const large = pair[0].length > largestDiffed || pair[1].length > largestDiffed;
           return {
             path: path,
             change: !from ? 'added' : !to ? 'removed' : 'changed',
-            patch: Diff.structuredPatch(path, path, pair[0], pair[1], base.label, self.label, { context: 3 })
+            patch: large ? null : Diff.structuredPatch(path, path, pair[0], pair[1], base.label, self.label, { context: 3 })
           };
         });
       })).then(function (list) {
@@ -148,6 +151,11 @@
           file.open = true;
           const summary = el('summary');
           summary.append(el('code', null, c.path), ' ', el('span', 'meta', c.change));
+          if (!c.patch) {
+            file.append(summary, el('p', 'meta', 'Too large to compare here.'));
+            out.append(file);
+            continue;
+          }
           const pre = el('pre', 'diff');
           for (const h of c.patch.hunks) {
             // a line a block (style.css), so its background spans the width

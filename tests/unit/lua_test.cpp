@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -966,6 +967,39 @@ end
     EXPECT_EQ(read_file(dir.path() / "source" / "CMakeLists.txt").value_or("?"), "project(x)\n");
     EXPECT_EQ(out->warnings, std::vector<std::string>{"check this"});
     EXPECT_NE(log().find("logged\t42\nwarning: check this\nprinted\n"), std::string::npos) << log();
+}
+
+// build-lua-api.md 6.3: compressed text of the recipe unpacked into the source, an unchanged file left as it is
+TEST_F(build_script, decompresses_recipe_files)
+{
+    auto const fixture = [](std::string const& name) { return read_file(path_from_utf8(OTOK_TEST_DATA_DIR "/xz/" + name)).value_or(""); };
+    dir.write("recipe/deepfreeze.c.xz", fixture("text.txt.xz"));
+    dir.write("recipe/plain.txt.xz", fixture("plain.txt.xz"));
+    std::string const script = R"(
+function build(slice, options, deps)
+    otok.decompress(slice.recipe .. "/deepfreeze.c.xz", "Python/deepfreeze/deepfreeze.c")
+    return finish(slice)
+end
+)";
+    auto out = run(script);
+    ASSERT_TRUE(out.has_value()) << out.error().message;
+    std::filesystem::path const unpacked = base / "source" / "Python" / "deepfreeze" / "deepfreeze.c";
+    std::string const text = "generated text: \xC3\xA9\n";
+    EXPECT_EQ(read_file(unpacked).value_or("?"), text + text + text);
+
+    auto const old = std::filesystem::file_time_type::clock::now() - std::chrono::hours{1};
+    std::filesystem::last_write_time(unpacked, old);
+    out = run(script);
+    ASSERT_TRUE(out.has_value()) << out.error().message;
+    EXPECT_EQ(std::filesystem::last_write_time(unpacked), old);
+
+    auto refused = run("function build(slice)\n    otok.decompress(slice.recipe .. '/plain.txt.xz', 'plain.txt')\nend\n");
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().message.find("otok.decompress: '"), std::string::npos) << refused.error().message;
+    EXPECT_NE(refused.error().message.find("plain.txt.xz': the data is not xz"), std::string::npos) << refused.error().message;
+    auto confined = run("function build(slice)\n    otok.decompress(slice.recipe .. '/deepfreeze.c.xz', slice.recipe .. '/x')\nend\n");
+    ASSERT_FALSE(confined.has_value());
+    EXPECT_NE(confined.error().message.find("is outside the directories build.lua may write"), std::string::npos) << confined.error().message;
 }
 
 #ifdef _WIN32
