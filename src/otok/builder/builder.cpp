@@ -2850,7 +2850,19 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
 
         // the results (build-lua-api.md 8): their kinds by the linkage, checked by the target too
         std::vector<std::string> leaks;  // as the host writes them and with `/`, as build.lua sees them
-        for (fs::path const& dir : {base, work, cache_.root(), virtual_drives::to_virtual(cache_.root())}) {
+        std::vector<fs::path> leaking{base, work, cache_.root()};
+        // the cache on its letter is the root of a drive (`O:\`), whose name alone is in any text ("to:\" of tcltest's
+        // messages): each entry of the cache on it is looked for instead
+        fs::path const cache_letter = virtual_drives::to_virtual(cache_.root());
+        if (cache_letter == cache_letter.root_path()) {
+            for (auto it = fs::directory_iterator{cache_.root(), ec}; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+                leaking.push_back(cache_letter / it->path().filename());
+            }
+            ec.clear();
+        } else {
+            leaking.push_back(cache_letter);
+        }
+        for (fs::path const& dir : leaking) {
             leaks.push_back(path_to_utf8(dir));
             leaks.push_back(slashed(dir));
         }

@@ -1152,8 +1152,19 @@ TEST(host_target, delivers_trees)
     EXPECT_FALSE(std::filesystem::exists(p.output("Trees/licenses/tree-ext")));
     EXPECT_TRUE(std::filesystem::exists(p.output("Trees/" + arch + "/lib/cmake/TreeBase/TreeBaseConfig.cmake")));
 
+    // a text with the names of drives (tcltest's "Moving file to:\"): not taken for the cache on its letter, the root of
+    // a drive on Windows
+    std::string drives;
+    for (char c = 'a'; c <= 'z'; ++c) {
+        std::string const upper(1, static_cast<char>(c - 'a' + 'A'));
+        drives += std::string{c} + ":\\\\ " + std::string{c} + ":/ " + upper + ":\\\\ " + upper + ":/ ";  // `\\` of Lua
+    }
+    p.write("recipes/tree-base/build.lua", "function build(slice, options, deps)\n    otok.cmake{}\n"
+        "    otok.write(slice.prefix .. '/share/treebase/drives.txt', '" + drives + "')\n    return { tree = slice.prefix }\nend\n");
+    ASSERT_EQ(p.run({"install"}), 0) << p.err.str() << p.out.str();
+
     // a text file of a tree naming the build: refused, with the file
-    std::string const script = "function build(slice, options, deps)\n    otok.cmake{}\n"
+    std::string const script ="function build(slice, options, deps)\n    otok.cmake{}\n"
                                "    otok.write(slice.prefix .. '/share/treebase/where.txt', slice.build)\n    return { tree = slice.prefix }\nend\n";
     p.write("recipes/tree-base/build.lua", script);
     EXPECT_NE(p.run({"install"}), 0);
