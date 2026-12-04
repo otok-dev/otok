@@ -1497,6 +1497,30 @@ TEST_F(builder_test, tool_dependencies_and_build_tools)
     EXPECT_EQ(entries(slices_of("a", "1.0")), 2u);  // build_tools and build
 }
 
+// a tool dependency asked for dynamic, whose recipe builds no static library (otok-toml.md 7, docs/PLAN.md decision 158)
+TEST_F(builder_test, tool_dependencies_asked_for_dynamic)
+{
+    write_recipe("gen", "1.0",
+        "function build(slice)\n    assert(slice.is_tool and slice.linkage == 'dynamic', slice.linkage)\n"
+        "    otok.write(slice.prefix .. '/lib/libgen.so', '\\127ELF\\2\\1' .. string.rep('\\0', 10) .. '\\3\\0')\n"
+        "    return { libraries = { gen = slice.prefix .. '/lib/libgen.so' }, headers = slice.prefix }\nend\n");
+    std::string text = read_file(project.path() / "recipes" / "gen" / "recipe.toml").value_or("");
+    text.replace(text.find("description = "), 0, "linkage = [\"dynamic\"]\n");
+    project.write("recipes/gen/recipe.toml", text);
+    std::string const tool_dep = "[tool-deps.gen]\nversion = \">= 1\"\ndefault-recipe = \"p/gen\"\n";
+    write_recipe("a", "1.0", build_lua("a", "    assert(deps.tools.gen.linkage == 'dynamic')\n"), tool_dep + "linkage = \"dynamic\"\n");
+    project.write("otok.toml", manifest + "[tool-deps.gen]\nrecipe = { path = \"recipes/gen\" }\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+
+    // nobody asks for it: static, which its recipe does not build
+    write_recipe("a", "1.0", build_lua("a"), tool_dep);
+    EXPECT_EQ(run({"update"}), 1);
+    EXPECT_NE(err.str().find("gen 1.0 cannot be built as static libraries for 'native' (its recipe builds 'dynamic'): a tool dependency is "
+                             "static unless asked for dynamic"),
+        std::string::npos)
+        << err.str();
+}
+
 // a library with build_tools that is a dependency and a tool package for the same slice: their build_tools in work
 // directories of their own (cache.md 7.1; boost of an iOS project and of a tool built for the Mac, both macosx-arm64)
 TEST_F(builder_test, build_tools_of_a_library_and_its_tool_package)

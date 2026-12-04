@@ -66,7 +66,7 @@ struct dependency
     std::optional<std::vector<std::string>> platforms;  // never for tool dependencies
     std::optional<std::string> source_path;             // `source = { path }`
     compile_flags flags;
-    std::optional<std::string> linkage;                 // "static", "dynamic"; never for tool dependencies
+    std::optional<std::string> linkage;                 // "static", "dynamic"; for a tool dependency, dynamic asked for (otok-toml.md 7)
     language_standards standards;                       // tool dependencies only (otok-toml.md 5.1)
     bool bundle_data = false;                           // its data files as resources (otok-toml.md 6); never for tool dependencies
     // built for the machine and copied into the tools output (otok-toml.md 7.1): none, every program of the recipe's
@@ -122,7 +122,7 @@ struct profile
     std::string name;
     std::map<std::string, target_overrides, std::less<>> targets;
     std::map<std::string, dependency_overrides, std::less<>> deps;
-    std::map<std::string, dependency_overrides, std::less<>> tool_deps;  // options only
+    std::map<std::string, dependency_overrides, std::less<>> tool_deps;  // options, flags and linkage
     source_position where;
 };
 
@@ -193,6 +193,10 @@ std::vector<std::string> build_configurations(target_settings const& ts, profile
 // The linkage the project chooses for `library` itself: the profile's and then the manifest's `[deps.<library>]`; nothing
 // when neither does, and the recipes of its dependents may ask for one (otok-toml.md 5).
 std::optional<std::string> chosen_linkage_of(manifest const& m, profile const* p, std::string_view library);
+
+// The same for `library` as a tool dependency: the profile's and then the manifest's `[tool-deps.<library>]` (otok-toml.md
+// 7, docs/PLAN.md decision 158).
+std::optional<std::string> chosen_tool_linkage_of(manifest const& m, profile const* p, std::string_view library);
 
 // The linkage of `library` on `target` as the project alone gives it (otok-toml.md 5): chosen_linkage_of, the profile's and
 // then the manifest's target table, the target's default. Resolution puts the dependents' requests between the two

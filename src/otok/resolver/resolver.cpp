@@ -178,8 +178,8 @@ struct graph_spec
     // the graph of a tool dependency (otok-lock.md 5.7): library → the versions the lock references for it there
     std::map<std::string, std::vector<std::string>, std::less<>> tool_preference;
     // The linkage the project asks for (otok-toml.md 5): configuration, library, platform → linkage;
-    // none in the tool resolution, whose packages are static. `chosen_linkage`: the one it chooses for the
-    // library itself, which wins over the dependents' requests; `linkage` comes after them.
+    // `static` in the tool resolution, a choice there rather than a preference (otok-toml.md 7). `chosen_linkage`: the
+    // one it chooses for the library itself, which wins over the dependents' requests; `linkage` comes after them.
     std::function<std::string(std::size_t, std::string const&, std::string const&)> linkage;
     std::function<std::optional<std::string>(std::size_t, std::string const&)> chosen_linkage;
     // The standard of a language the project asks for (otok-toml.md 5.1), in the same way; none: the recipe chooses.
@@ -225,6 +225,8 @@ struct linkage_choice
     // the preference of the target tables (theirs, their profile's or the target's), not a choice for the library: a
     // recipe that cannot build it builds what it can (docs/PLAN.md decision 136)
     bool preferred = false;
+    // the static of a tool graph that nobody asked for (docs/PLAN.md decision 158)
+    bool tool_default = false;
 };
 
 // The linkage of `n` in graph `g` and configuration `c` for platform `p` (otok-toml.md 5): the project's choice for the
@@ -242,11 +244,12 @@ std::expected<linkage_choice, std::string> node_linkage(graph_spec const& spec, 
         if (std::ranges::any_of(requests, [&](auto const& r) { return r.second != requests.front().second; })) {
             std::string message = "the dependents of " + in_quotes(n.library) + " ask for different linkages for " + in_quotes(p) + ":";
             for (auto const& [requester, linkage] : requests) message += "\n  " + requester + ": " + linkage;
-            return std::unexpected(message + "\nchoose one in otok.toml: [deps." + n.library + "] linkage = \"...\"");
+            return std::unexpected(message + "\nchoose one in otok.toml: [" + (spec.tool ? "tool-deps." : "deps.") + n.library + "] linkage = \"...\"");
         }
         return linkage_choice{requests.front().second, requests.front().first, false};
     }
-    return linkage_choice{spec.linkage(c, n.library, p), {}, true};
+    // a tool graph's static is a choice: a recipe that cannot build it fails, never falls back (docs/PLAN.md decision 158)
+    return linkage_choice{spec.linkage(c, n.library, p), {}, !spec.tool, spec.tool};
 }
 
 // The linkage a recipe builds for a choice, and why it is not the preferred one ("" when it is, or when the choice was
@@ -692,7 +695,7 @@ private:
 
     std::optional<std::string> check_linkage(node const& n) const
     {
-        if (spec_.tool || !spec_.linkage) return std::nullopt;
+        if (!spec_.linkage) return std::nullopt;
         for (std::size_t g = 0; g < n.graphs.size(); ++g) {
             node_graph const& ng = n.graphs[g];
             if (ng.chosen < 0) continue;
@@ -702,10 +705,16 @@ private:
                 for (std::string const& p : ng.configs[c].platforms) {
                     auto const linkage = node_linkage(spec_, n, g, c, p);
                     if (!linkage) return label + linkage.error();
-                    if (!linkage->preferred && std::ranges::find(r.linkage, linkage->linkage) == r.linkage.end()) {
+                    if (std::ranges::find(r.linkage, linkage->linkage) != r.linkage.end()) continue;
+                    if (linkage->tool_default) {
+                        return label + display(n) + " cannot be built as static libraries for " + in_quotes(p) + " (its recipe builds "
+                            + joined(r.linkage) + "): a tool dependency is static unless asked for dynamic; set 'linkage' in [deps."
+                            + n.library + "] of the recipe depending on it, or in [tool-deps." + n.library + "] of otok.toml";
+                    }
+                    if (!linkage->preferred) {
                         return label + display(n) + " cannot be built as " + linkage->linkage + " libraries for " + in_quotes(p)
                             + (linkage->requester.empty() ? std::string{} : ", which " + linkage->requester + " asks for,") + " (its recipe builds "
-                            + joined(r.linkage) + "); set 'linkage' in [deps." + n.library + "]";
+                            + joined(r.linkage) + "); set 'linkage' in [" + (spec_.tool ? "tool-deps." : "deps.") + n.library + "]";
                     }
                 }
             }
@@ -876,7 +885,7 @@ resolved_package make_package(node const& n, std::size_t g, graph_spec const& sp
             pc.platforms.assign(nc.platforms.begin(), nc.platforms.end());
             pc.options = nc.merged;
             pc.requests = nc.requests;
-            if (!spec.tool && spec.linkage) {
+            if (spec.linkage) {
                 for (std::string const& platform : nc.platforms) {
                     auto const choice = node_linkage(spec, n, g, k, platform);
                     if (!choice) continue;
@@ -951,6 +960,7 @@ struct tool_request
     bool prerelease = false;
     recipe_id const* default_recipe = nullptr;
     option_values const* requires_options = nullptr;
+    std::string const* linkage = nullptr;     // the edge's linkage (docs/PLAN.md decision 158)
     std::optional<recipe_ref> ref;            // programs of a dependency (recipe-toml.md 13.2): its recipe
     std::optional<version_constraint> exact;  // and its version
     std::vector<std::vector<std::set<std::string>>> platforms;  // per tool graph and configuration
@@ -1000,6 +1010,7 @@ public:
         req.prerelease = e.prerelease;
         req.default_recipe = &e.default_recipe;
         req.requires_options = &e.requires_options;
+        req.linkage = e.linkage ? &*e.linkage : nullptr;
         req.platforms.assign(base_.graphs.size(), std::vector<std::set<std::string>>(base_.labels.size()));
         return req;
     }
@@ -1026,7 +1037,7 @@ public:
         if (auto const it = memo_.find(key); it != memo_.end()) return it->second;
 
         incoming const in{req.requester, req.exact ? &*req.exact : req.constraint, req.prerelease, req.default_recipe, req.requires_options,
-            nullptr, req.ref ? &*req.ref : nullptr};
+            req.linkage, req.ref ? &*req.ref : nullptr};
         spec.roots.push_back({library, in, req.platforms});
         std::string const what = req.requester.empty() ? "the tool " + in_quotes(library)
                                                        : "the tool dependency of " + req.requester + " on " + in_quotes(library);
@@ -1159,6 +1170,7 @@ private:
         if (req.requires_options) {
             for (auto const& [name, value] : *req.requires_options) key += "\noption " + name + "=" + format_option_value(value.value);
         }
+        if (req.linkage) key += "\nlinkage " + *req.linkage;
         for (std::size_t h = 0; h < req.platforms.size(); ++h) {
             for (std::size_t c = 0; c < req.platforms[h].size(); ++c) {
                 if (!req.platforms[h][c].empty()) key += "\ngraph " + std::to_string(h) + " " + std::to_string(c);
@@ -1253,6 +1265,14 @@ private:
             } else if (qc.options != pc.options) {
                 error(base_.labels[c] + "the tool " + what + " is needed with different options by " + requesters(q) + " and by " + requesters(p)
                     + "; one build serves both: choose the options in otok.toml, [tool-deps." + p.library + "] options");
+                return false;
+            } else if (qc.linkage != pc.linkage) {
+                auto const text = [](package_configuration const& x) {
+                    return x.linkage.empty() ? std::string{"static"} : x.linkage.begin()->second;
+                };
+                error(base_.labels[c] + "the tool " + what + " is needed " + text(q.configurations[c]) + " by " + requesters(q) + " and "
+                    + text(pc) + " by " + requesters(p) + "; one build serves both: choose it in otok.toml, [tool-deps." + p.library
+                    + "] linkage");
                 return false;
             }
         }
@@ -1475,6 +1495,10 @@ std::optional<resolution> resolve(manifest const& m, std::span<target_info const
     tool.standard = [&](std::size_t, std::string const& library, std::string const&, language l) -> std::optional<int> {
         return targets.empty() ? std::nullopt : standard_of(m, nullptr, library, true, *targets.front(), l);
     };
+    // static unless asked for dynamic: by the project's [tool-deps] (chosen) or the dependents' recipes (docs/PLAN.md
+    // decision 158)
+    tool.linkage = [](std::size_t, std::string const&, std::string const&) { return std::string{"static"}; };
+    tool.chosen_linkage = [&](std::size_t c, std::string const& library) { return chosen_tool_linkage_of(m, profile_of(c), library); };
     tool.labels = target.labels;
     tool.os_of_platform = target.os_of_platform;
     tool.target_of_platform = target.target_of_platform;

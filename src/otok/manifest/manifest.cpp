@@ -548,10 +548,10 @@ std::optional<dependency> manifest_reader::dependency_entry(toml_table& deps, st
             t->ignore("platforms");
             ok = false;
         }
+        // static unless asked for dynamic (otok-toml.md 7, docs/PLAN.md decision 158)
         if (t->contains("linkage")) {
-            t->error(t->position("linkage"), t->describe("linkage") + " is not allowed: a tool dependency is always built static");
-            t->ignore("linkage");
-            ok = false;
+            dep.linkage = read_linkage(*t, nullptr);
+            if (!dep.linkage) ok = false;
         }
         if (t->contains("bundle-data")) {
             t->error(t->position("bundle-data"), t->describe("bundle-data") + " is not allowed: a tool dependency does not reach the product");
@@ -743,7 +743,7 @@ std::optional<profile> manifest_reader::profile_entry(toml_table& profiles, std:
             if (!tool && lt->contains("platforms")) {
                 overrides.platforms = platforms(*lt, "platforms", nullptr, need::optional);
             }
-            if (!tool) overrides.linkage = read_linkage(*lt, nullptr);
+            overrides.linkage = read_linkage(*lt, nullptr);
             if (!tool) refuse_standards(*lt, "the profile's target table");
             lt->finish();
             (tool ? p.tool_deps : p.deps).emplace(library, std::move(overrides));
@@ -1189,6 +1189,15 @@ std::optional<std::string> chosen_linkage_of(manifest const& m, profile const* p
         if (auto it = p->deps.find(library); it != p->deps.end() && it->second.linkage) return *it->second.linkage;
     }
     if (dependency const* d = m.find_dep(library); d && d->linkage) return *d->linkage;
+    return std::nullopt;
+}
+
+std::optional<std::string> chosen_tool_linkage_of(manifest const& m, profile const* p, std::string_view library)
+{
+    if (p) {
+        if (auto it = p->tool_deps.find(library); it != p->tool_deps.end() && it->second.linkage) return *it->second.linkage;
+    }
+    if (dependency const* d = m.find_tool_dep(library); d && d->linkage) return *d->linkage;
     return std::nullopt;
 }
 

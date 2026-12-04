@@ -1080,6 +1080,8 @@ std::expected<std::vector<built_package>, std::vector<error>> builder::build_all
             // in the environment of its graph: tool-build-on's, or another its recipe builds in (docs/PLAN.md decision 86)
             specs.push_back(*tool_slice_);
             specs.back().environment = r_.tool_graphs[p->graph].environment;
+            // static unless the resolution took dynamic for it (otok-toml.md 7, docs/PLAN.md decision 158)
+            if (auto const it = pc.linkage.find(tool_slice_->platform); it != pc.linkage.end()) specs.back().linkage = it->second;
         } else {
             for (std::string const& platform : pc.platforms) {
                 build_target* target = target_of_platform(targets_, platform);

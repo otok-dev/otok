@@ -991,6 +991,76 @@ TEST(resolver, tool_dependencies)
     EXPECT_NE(o.text().find("cannot resolve the tool dependency of p/grpc 1.0 on 'protobuf': no version of 'protobuf'"), std::string::npos) << o.text();
 }
 
+// Tool dependencies are static unless asked for dynamic; a recipe building no static library needs that (otok-toml.md 7,
+// docs/PLAN.md decision 158)
+TEST(resolver, linkage_of_tool_dependencies)
+{
+    std::string const both = "linkage = [\"static\", \"dynamic\"]\n";
+    memory_provider p;
+    p.add({.library = "tk", .version = "1.0", .recipe_keys = "linkage = [\"dynamic\"]\n"});
+    p.add({.library = "z", .version = "1.0", .recipe_keys = both});
+    p.add({.library = "py", .version = "1.0", .extra = recipe_dep("tk", "1.0")});
+    p.add({.library = "py-dyn", .version = "1.0", .extra = recipe_dep("tk", "1.0", "linkage = \"dynamic\"\n")});
+    p.add({.library = "uses-z", .version = "1.0", .extra = recipe_dep("z", "1.0")});
+    p.add({.library = "uses-z-dyn", .version = "1.0", .extra = recipe_dep("z", "1.0", "linkage = \"dynamic\"\n")});
+    // a library of the project whose recipe has tool dependencies on `tools`
+    std::set<std::string> added;
+    auto const app = [&](std::string const& name, std::vector<std::string> const& tools) {
+        std::string extra;
+        for (std::string const& tool : tools) extra += recipe_dep(tool, "1.0", "", "tool-deps");
+        if (added.insert(name).second) p.add({.library = name, .version = "1.0", .extra = extra});
+        return dep(name, "1.0");
+    };
+    auto const linkage = [](outcome const& o, std::string_view library) {
+        auto const* t = o.r->find_tool(library);
+        if (!t) return std::string{"<none>"};
+        auto const it = t->configurations[0].linkage.find("macosx");
+        return it == t->configurations[0].linkage.end() ? std::string{"<unset>"} : it->second;
+    };
+
+    // nobody asks: static, which tk's recipe does not build
+    auto o = run(p, app("a1", {"py"}));
+    EXPECT_FALSE(o.r);
+    EXPECT_NE(o.text().find("p/tk 1.0 cannot be built as static libraries for 'macosx' (its recipe builds 'dynamic'): a tool dependency is "
+                            "static unless asked for dynamic; set 'linkage' in [deps.tk] of the recipe depending on it, or in [tool-deps.tk] "
+                            "of otok.toml"), std::string::npos) << o.text();
+
+    // the project asks for it
+    o = run(p, app("a1", {"py"}) + "[tool-deps.tk]\nrecipe = \"p/tk\"\nversion = \"1.0\"\nlinkage = \"dynamic\"\n");
+    ASSERT_TRUE(o.r) << o.text();
+    EXPECT_EQ(linkage(o, "tk"), "dynamic");
+    EXPECT_EQ(linkage(o, "py"), "static");
+
+    // the dependent's recipe asks for it, in [deps] or in [tool-deps]
+    o = run(p, app("a2", {"py-dyn"}));
+    ASSERT_TRUE(o.r) << o.text();
+    EXPECT_EQ(linkage(o, "tk"), "dynamic");
+    p.add({.library = "gen", .version = "1.0", .extra = recipe_dep("tk", "1.0", "linkage = \"dynamic\"\n", "tool-deps")});
+    o = run(p, dep("gen", "1.0"));
+    ASSERT_TRUE(o.r) << o.text();
+    EXPECT_EQ(linkage(o, "tk"), "dynamic");
+
+    // a library that builds both: static by default
+    o = run(p, app("a3", {"uses-z"}));
+    ASSERT_TRUE(o.r) << o.text();
+    EXPECT_EQ(linkage(o, "z"), "static");
+
+    // one tool package, one linkage: two tools needing it differently fail, the project's choice settles it
+    o = run(p, app("a4", {"uses-z", "uses-z-dyn"}));
+    EXPECT_FALSE(o.r);
+    EXPECT_NE(o.text().find("the tool 'z' 1.0 is needed static by p/uses-z 1.0 and dynamic by p/uses-z-dyn 1.0; one build serves both: "
+                            "choose it in otok.toml, [tool-deps.z] linkage"), std::string::npos) << o.text();
+    o = run(p, app("a4", {"uses-z", "uses-z-dyn"}) + "[tool-deps.z]\nrecipe = \"p/z\"\nversion = \"1.0\"\nlinkage = \"dynamic\"\n");
+    ASSERT_TRUE(o.r) << o.text();
+    EXPECT_EQ(linkage(o, "z"), "dynamic");
+
+    // the project choosing a linkage the recipe does not build
+    o = run(p, app("a1", {"py"}) + "[tool-deps.tk]\nrecipe = \"p/tk\"\nversion = \"1.0\"\nlinkage = \"static\"\n");
+    EXPECT_FALSE(o.r);
+    EXPECT_NE(o.text().find("p/tk 1.0 cannot be built as static libraries for 'macosx' (its recipe builds 'dynamic'); set 'linkage' in "
+                            "[tool-deps.tk]"), std::string::npos) << o.text();
+}
+
 // Graphs (otok-lock.md 2, 5.3, 5.4; docs/PLAN.md decision 82): one per target table and environment, one version of a
 // library in all of them, the variant of each by its cells; tool graphs by the systems the environments run on.
 namespace {

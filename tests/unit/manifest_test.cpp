@@ -419,8 +419,15 @@ TEST(manifest, checks_configurations_and_linkage)
             .reports("deps.a asks for dynamic libraries, which the device target does not build; narrow 'platforms' of deps.a"));
     EXPECT_TRUE(static_only("[deps.a]\nrecipe = { path = \"a\" }\n[profile.p]\ndeps.a = { linkage = \"dynamic\" }\n")
             .reports("profile.p.deps.a asks for dynamic libraries, which the device target does not build"));
-    EXPECT_TRUE(apple("[tool-deps.a]\nrecipe = { path = \"a\" }\nlinkage = \"dynamic\"\n")
-            .reports("'linkage' in tool-deps.a is not allowed: a tool dependency is always built static"));
+    // a tool dependency asked for dynamic (otok-toml.md 7, docs/PLAN.md decision 158), in a profile too
+    auto tool = apple("[tool-deps.a]\nrecipe = { path = \"a\" }\nlinkage = \"dynamic\"\n[profile.p]\ntool-deps.a = { linkage = \"static\" }\n");
+    ASSERT_TRUE(tool.m.has_value()) << messages(tool.diags);
+    EXPECT_EQ(tool.m->find_tool_dep("a")->linkage, "dynamic");
+    EXPECT_EQ(chosen_tool_linkage_of(*tool.m, nullptr, "a"), "dynamic");
+    EXPECT_EQ(chosen_tool_linkage_of(*tool.m, tool.m->find_profile("p"), "a"), "static");
+    EXPECT_EQ(chosen_tool_linkage_of(*tool.m, nullptr, "b"), std::nullopt);
+    EXPECT_TRUE(apple("[tool-deps.a]\nrecipe = { path = \"a\" }\nlinkage = \"shared\"\n")
+            .reports("'linkage' in tool-deps.a must be \"static\" or \"dynamic\", not 'shared'"));
     EXPECT_TRUE(apple("[tool-deps.a]\nrecipe = { path = \"a\" }\nbundle-data = true\n")
             .reports("'bundle-data' in tool-deps.a is not allowed: a tool dependency does not reach the product"));
     auto bundled = apple("[deps.a]\nrecipe = { path = \"a\" }\nbundle-data = true\n");

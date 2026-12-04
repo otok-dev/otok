@@ -1053,11 +1053,9 @@ void recipe_reader::dependencies(toml_table& root, std::string_view key, bool to
         }
         dep.prerelease = d->boolean("prerelease").value_or(false);
         dep.requires_options = read_option_values(*d, "requires-options");
+        // in [tool-deps] too: static unless asked for dynamic (recipe-toml.md 9, docs/PLAN.md decision 158)
         if (auto linkage = d->string("linkage")) {
-            if (tool) {
-                d->error(d->position("linkage"), d->describe("linkage") + " is not for a tool dependency: tools are static");
-                ok = false;
-            } else if (*linkage != "static" && *linkage != "dynamic") {
+            if (*linkage != "static" && *linkage != "dynamic") {
                 d->error(d->position("linkage"), d->describe("linkage") + " must be \"static\" or \"dynamic\", not " + in_quotes(*linkage));
                 ok = false;
             } else {

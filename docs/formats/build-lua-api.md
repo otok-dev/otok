@@ -93,7 +93,7 @@ A read-only table. Paths are absolute, with `/` as separator on every host.
 | `triple` | string | Clang target triple with deployment version: `"arm64-apple-ios15.0-simulator"`. |
 | `configuration` | string or nil | `"release"` or `"debug"`; nil in a slice of both configurations (3.6). |
 | `configurations` | array of strings | The configurations the slice builds: `{ "release" }`, `{ "debug" }`, or `{ "release", "debug" }` in a slice of both (3.6); empty in the `headers` slice. |
-| `linkage` | string | `"static"` or `"dynamic"`: what the project asks for (`otok-toml.md` 5), one of the recipe's `[recipe] linkage`; `"static"` in tool slices. |
+| `linkage` | string | `"static"` or `"dynamic"`: what the project asks for (`otok-toml.md` 5), one of the recipe's `[recipe] linkage`; in tool slices `"static"` unless the library is asked for `"dynamic"` (`otok-toml.md` 7). |
 | `c_standard` | integer or nil | The C standard of the target (`otok-toml.md` 5.1), `11`: the project's, or the lowest the recipes allow; nil when there is none and the recipe chooses. Its flag is in `toolchain.cflags` (none for C89 and C99 with MSVC), and the helpers pass it on (6.2). |
 | `cxx_standard` | integer or nil | The C++ standard of the target (`otok-toml.md` 5.1), `23`: the project's, or the lowest the recipes allow; nil when there is none and the recipe chooses. Its flag is in `toolchain.cxxflags`, and the helpers pass it on (6.2). |
 | `headers` | boolean | `true` in the one slice of a package of products of headers only (3.5), which has no platform, architecture or compiler: the fields above but `name`, `os` and `version` are nil there. |

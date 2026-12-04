@@ -831,7 +831,7 @@ target, and profiles may change both (8). Between the two, a library the project
 takes the one its dependents' recipes ask for (`recipe-toml.md` 9, `[deps.<library>] linkage`); dependents
 asking for different ones are an error naming them, which `[deps.<library>] linkage` settles. In order: the
 profile's `[deps]`, `[deps]`, the dependents' recipes, the profile's target table, the target table, the target.
-`[apple]` packages dynamic libraries as frameworks (4.10). Tool dependencies are always static.
+`[apple]` packages dynamic libraries as frameworks (4.10). Tool dependencies are static unless asked for dynamic (7).
 
 The first three choose the linkage of one library: the recipe must list it in `[recipe] linkage` (`recipe-toml.md`
 3), otherwise resolution fails naming who asked for it. The last three are a preference for every library of the
@@ -1079,8 +1079,15 @@ appear in both with different recipes, versions and options. A toolchain that na
 on the library of its name (`recipe-toml.md` 13.1), so `[tool-deps.cmake]` chooses the CMake recipes use.
 
 Keys: `recipe`, `version`, `prerelease`, `options`, `source`, `cflags`, `cxxflags`, `ldflags`, `c-standard`, `cxx-standard`, with the
-meaning of section 6, and `deliver` (7.1).
+meaning of section 6, `linkage` (below) and `deliver` (7.1).
 `platforms` is not allowed: a tool dependency is built for the tool slice only.
+
+The libraries of the tool slices are `static`, so that a tool needs nothing beside it, unless `dynamic` is asked for:
+by `linkage` here, by the profile's `[tool-deps.<library>]`, or by the recipes depending on the library (`linkage` of
+their `[deps]` or `[tool-deps]`, `recipe-toml.md` 9), in that order; dependents asking for different ones are an error
+that `linkage` here settles. A library whose recipe builds no static library (`[recipe] linkage = ["dynamic"]`, as
+Tcl/Tk's) fails resolution as a tool dependency unless asked for `dynamic`, since its dependents' builds must then
+find it beside them. A tool package of a library and version has one linkage, for every tool that uses it.
 
 The tool slice is built for the build machine by the target of its system: on macOS the
 `macosx` platform of `apple`, on Linux `linux`, on Windows `windows`, in the environment `[otok] tool-build-on` names
@@ -1135,7 +1142,8 @@ Such a library is resolved as a tool dependency of the project in the tool graph
 outputs of the targets they make `[otok] tools-output` (3, default `Otok/tools`) hold exactly the delivered tools:
 
 - `<tools-output>/<library>/`: the prefix of its tool slice as `build` left it, with `bin/` and whatever else the recipe
-  installs. Tool slices are release and static (5), so the programs need nothing beside them but the system's libraries.
+  installs. Tool slices are release and static (5, 7), so the programs need nothing beside them but the system's
+  libraries, and the dynamic libraries of dependencies asked for `dynamic`, which the recipe puts in its prefix.
 - `<tools-output>/otok-tools.toml`: the paths of their programs (`[tool] programs`, as `build` returned them), relative
   to the file:
 
@@ -1181,7 +1189,7 @@ applies. A profile may contain:
 |---|---|
 | `apple`, `android`, `windows`, `linux` | `platforms`, `architectures`, `deployment`, `cflags`, `cxxflags`, `ldflags`, `configurations`, `linkage`, `c-standard`, `cxx-standard`; not `build-on`, which chooses the recipes (4.9) |
 | `deps.<library>` | `options`, `platforms`, `cflags`, `cxxflags`, `ldflags`, `linkage` |
-| `tool-deps.<library>` | `options`, `cflags`, `cxxflags`, `ldflags` |
+| `tool-deps.<library>` | `options`, `cflags`, `cxxflags`, `ldflags`, `linkage` |
 
 A profile cannot add or remove dependencies, change a `recipe`, `version`, `prerelease` or `source`,
 or change `[policy]` or `[fetch]`: the set of inputs to fetch stays the same in every profile, so one

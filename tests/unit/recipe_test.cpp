@@ -486,8 +486,10 @@ TEST(recipe, reads_the_linkage_of_a_dependency)
     EXPECT_EQ(ok.r->dependencies[0].linkage, "static");
     EXPECT_TRUE(parse_with("[deps.zlib]\nversion = \"1\"\ndefault-recipe = \"p/zlib\"\nlinkage = \"shared\"\n")
                     .reports("'linkage' in deps.zlib must be \"static\" or \"dynamic\", not 'shared'"));
-    EXPECT_TRUE(parse_with("[tool-deps.zlib]\nversion = \"1\"\ndefault-recipe = \"p/zlib\"\nlinkage = \"dynamic\"\n")
-                    .reports("'linkage' in tool-deps.zlib is not for a tool dependency: tools are static"));
+    // a tool dependency asked for dynamic (recipe-toml.md 9, docs/PLAN.md decision 158)
+    auto tool = parse_with("[tool-deps.zlib]\nversion = \"1\"\ndefault-recipe = \"p/zlib\"\nlinkage = \"dynamic\"\n");
+    ASSERT_TRUE(tool.r.has_value()) << messages(tool.diags);
+    EXPECT_EQ(tool.r->tool_dependencies[0].linkage, "dynamic");
 }
 
 // a static dependency's symbols exported from the recipe's dynamic library (otok-toml.md 5.2, docs/PLAN.md decision 136)
