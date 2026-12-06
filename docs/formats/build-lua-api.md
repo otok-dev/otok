@@ -272,7 +272,9 @@ addition; it is built for the tool slice. `tools` is therefore reserved and cann
   runs that program; otok names those the build ran (`recipe-toml.md` 13). A name the recipe gives as `false` in
   `[toolchains]` runs a script that fails as a program not found does. A make, declared or not, gets the jobserver
   as it takes it: before one older than 4.4 its script opens the fifo of `MAKEFLAGS` as descriptors 3 and 4 (6.2), and
-  `MAKE` names the script `make`. Python gets none of the user's modules: `PYTHONNOUSERSITE=1`, and no
+  `MAKE` names the script `make`. A path of these scripts that the build writes into the files it installs (Qt keeps
+  the pkg-config it found in `mkspecs/qmodule.pri`) is the path of the program the script runs again before the checks
+  of 8, in every text file of the prefix and of the tree. Python gets none of the user's modules: `PYTHONNOUSERSITE=1`, and no
   `PYTHONPATH` or `PYTHONHOME`, which an environment captured from the user's (Visual Studio's on Windows) would
   bring. The targets that build for the machine's own system start from nothing of the user's too: in `linux` the
   `PATH` is the directories of its compilers, then `/usr/bin:/bin:/usr/sbin:/sbin`; in `windows/msvc` and

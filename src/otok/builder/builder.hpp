@@ -268,6 +268,12 @@ std::span<std::string const> companion_programs(std::string_view toolchain);
 // pkg-config, python3 of python, gm4 of m4.
 std::span<std::string const> program_aliases(std::string_view toolchain);
 
+// Writes back, in the text files under `root`, the path of each script of `launchers_dir` that a build recorded (Qt's
+// PKG_CONFIG_EXECUTABLE in qmodule.pri) as the path of the program it runs, `programs` by the script's name: what the files
+// held before the scripts (decision 163). Scripts of other names, binaries and symbolic links are left as they are.
+void restore_launched_programs(std::filesystem::path const& root, std::filesystem::path const& launchers_dir,
+    std::map<std::string, std::filesystem::path> const& programs);
+
 }  // namespace detail
 
 class builder

@@ -2350,6 +2350,21 @@ TEST(builder, writes_the_launchers_of_a_slice)
     EXPECT_TRUE(detail::program_aliases("cmake").empty());
 }
 
+// a path of a script that the build wrote down is the program's again; a longer name, another script and binaries stay
+TEST(builder, writes_back_the_programs_of_recorded_launchers)
+{
+    test::temp_dir dir;
+    dir.write("prefix/mkspecs/qmodule.pri", "PKG_CONFIG_EXECUTABLE = /w/work/bin/pkg-config\nQMAKE_X = /w/work/bin/pkg-config.d/x\n");
+    dir.write("prefix/lib/cmake/a.cmake", "set(P \"/w/work/bin/python3\")\nset(Q \"/w/work/bin/python\")\nset(R \"/w/work/bin/m4\")\n");
+    dir.write("prefix/lib/blob", std::string{"/w/work/bin/python3\0", 20});
+    std::map<std::string, std::filesystem::path> programs{
+        {"pkg-config", "/usr/bin/pkg-config"}, {"python", "/c/py/bin/python"}, {"python3", "/c/py/bin/python3"}};
+    detail::restore_launched_programs(dir.path() / "prefix", "/w/work/bin", programs);
+    EXPECT_EQ(read_file(dir.path() / "prefix/mkspecs/qmodule.pri").value_or(""), "PKG_CONFIG_EXECUTABLE = /usr/bin/pkg-config\nQMAKE_X = /w/work/bin/pkg-config.d/x\n");
+    EXPECT_EQ(read_file(dir.path() / "prefix/lib/cmake/a.cmake").value_or(""), "set(P \"/c/py/bin/python3\")\nset(Q \"/c/py/bin/python\")\nset(R \"/w/work/bin/m4\")\n");
+    EXPECT_EQ(read_file(dir.path() / "prefix/lib/blob").value_or(""), (std::string{"/w/work/bin/python3\0", 20}));
+}
+
 #ifndef _WIN32
 
 // the script run: an older make gets the fifo as descriptors 3 and 4 and MAKEFLAGS as it takes them

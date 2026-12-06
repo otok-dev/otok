@@ -457,6 +457,39 @@ std::map<std::string, std::string> read_key(fs::path const& file)
 
 }  // namespace
 
+void detail::restore_launched_programs(fs::path const& root, fs::path const& launchers_dir, std::map<std::string, fs::path> const& programs)
+{
+    if (programs.empty()) return;
+    std::string const dir = path_to_utf8(launchers_dir.generic_u8string()) + "/";
+    auto const name_char = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || c == '+';
+    };
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator{long_path(root), ec}; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+        std::error_code fec;
+        if (it->is_symlink(fec) || !it->is_regular_file(fec)) continue;
+        auto const text = read_file(it->path());
+        if (!text || text->find(dir) == std::string::npos || text->find('\0') != std::string::npos) continue;
+        std::string out;
+        std::size_t from = 0;
+        for (std::size_t at = text->find(dir); at != std::string::npos; at = text->find(dir, at + 1)) {
+            std::size_t end = at + dir.size();
+            while (end < text->size() && name_char((*text)[end])) ++end;
+            auto const program = programs.find(text->substr(at + dir.size(), end - at - dir.size()));
+            if (program == programs.end()) continue;
+            out.append(*text, from, at - from);
+            out += path_to_utf8(program->second.generic_u8string());
+            from = end;
+            at = end - 1;
+        }
+        if (from == 0) continue;
+        out.append(*text, from);
+        // a new file, not the old one written over: a file linked elsewhere stays as it was; its permissions kept (Qt's scripts)
+        auto const perms = fs::status(it->path(), fec).permissions();
+        if (write_file_atomic(it->path(), out)) fs::permissions(it->path(), perms, fec);
+    }
+}
+
 std::string detail::program_launcher(launcher_spec const& l)
 {
     std::string const path = path_to_utf8(l.program.generic_u8string());
@@ -2873,6 +2906,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             append_to_path(slice.toolchain.env, program.parent_path());
         }
         std::map<std::string, fs::path> system_programs;  // those of the machine run through a recording script
+        std::map<std::string, fs::path> launched;  // every script of <work>/bin that runs a program, by name: the program
 #ifndef _WIN32
         // the programs that the build's own tools run by name, from PATH (GCC's lto-wrapper runs MAKE, else make; configure
         // runs perl and m4; meson runs ninja): first in PATH, a script for each toolchain of the slice, its program (by the
@@ -2930,6 +2964,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
                         | fs::perms::others_exec, ec);
                     if (ec) return failed("cannot make '" + path_to_utf8(script) + "' executable: " + ec.message());
                     if (!l.recorded_as.empty()) system_programs.emplace(name, l.program);
+                    if (l.unused.empty()) launched.emplace(name, l.program);
                 }
                 prepend_to_path(slice.toolchain.env, dir);
                 if (launchers.contains("make")) set_variable(slice.toolchain.env, "MAKE", path_to_utf8(dir / "make"));
@@ -3074,6 +3109,9 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         };
         // every binary of a tree is checked as returned libraries and programs are, and no text file of it names this build
         // (build-lua-api.md 8)
+        // paths of the scripts of <work>/bin that the build wrote down are those of their programs again (decision 163)
+        detail::restore_launched_programs(slice.prefix, base / "bin", launched);
+        if (built->tree && !is_within(*built->tree, slice.prefix)) detail::restore_launched_programs(*built->tree, base / "bin", launched);
         // pkg-config files no longer name the prefix (decision 72), before a tree's text files are checked for it
         relocate_pkg_config(slice.prefix);
         std::vector<fs::path> tree_binaries;  // its dynamic libraries and programs, for the check of what they load
