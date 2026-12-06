@@ -71,6 +71,20 @@ TEST(sandbox, writes_the_options_of_bubblewrap)
     EXPECT_EQ(sandbox_command(bubblewrap, spec, "/unused/sandbox.sb"), command);
 }
 
+// what makes bubblewrap's namespaces where bwrap cannot: Ubuntu 24.04's AppArmor restriction, a container
+TEST(sandbox, tells_what_makes_bubblewrap_work)
+{
+    EXPECT_EQ(detail::bubblewrap_hint("1\n", false),
+        "AppArmor restricts unprivileged user namespaces on this system (kernel.apparmor_restrict_unprivileged_userns = 1), "
+        "as Ubuntu 24.04 does; give bwrap an AppArmor profile that allows them: "
+        "https://otok-dev.github.io/start/install-details/#ubuntu-2404-and-apparmor");
+    EXPECT_EQ(detail::bubblewrap_hint("1\n", true),
+        "otok runs in a container, which keeps bwrap from making namespaces unless it runs with seccomp and AppArmor "
+        "unconfined; the container itself can be the isolation");
+    EXPECT_EQ(detail::bubblewrap_hint("0\n", false), "");
+    EXPECT_EQ(detail::bubblewrap_hint("", false), "");
+}
+
 TEST(sandbox, tells_builds_by_the_object_scope)
 {
     auto const a = detail::object_scope_of("/w/work/gmp-debug");

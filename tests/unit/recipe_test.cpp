@@ -1026,8 +1026,21 @@ TEST(recipe, checks_toolchains)
     EXPECT_TRUE(p.reports("the program 'msbuild' of [toolchains] has no 'default-recipe' building it")) << messages(p.diags);
     // the compiler of an environment, which its target finds, is no toolchain (docs/PLAN.md decision 85)
     EXPECT_TRUE(p.reports("the program 'clang-cl' of [toolchains] has no 'default-recipe' building it")) << messages(p.diags);
-    EXPECT_TRUE(p.reports("must be a version constraint or a table")) << messages(p.diags);
+    EXPECT_TRUE(p.reports("'ninja' in toolchains must be a version constraint, a table { version, targets, when, default-recipe } or false"))
+        << messages(p.diags);
     EXPECT_TRUE(p.reports("'Flat C' in [toolchains] is not a valid program name")) << messages(p.diags);
+}
+
+// a program the build does not use: false, which no toolchain is made of (recipe-toml.md 13, docs/PLAN.md decision 162)
+TEST(recipe, a_toolchain_the_build_does_not_use)
+{
+    auto p = parse_with("[toolchains]\nperl = false\ndoxygen = false\nninja = { version = \">= 1.10\", default-recipe = \"apotocki/ninja\" }\n");
+    ASSERT_TRUE(p.r.has_value()) << messages(p.diags);
+    EXPECT_EQ(p.r->unused_programs, (std::vector<std::string>{"perl", "doxygen"}));  // as written
+    ASSERT_EQ(p.r->toolchains.size(), 1u);
+    EXPECT_EQ(p.r->toolchains[0].name, "ninja");
+    EXPECT_TRUE(parse_with("[toolchains]\nperl = true\n").reports("'perl' in toolchains can be false only (the build does not use it)"));
+    EXPECT_TRUE(parse_with("[toolchains]\n\"Perl 5\" = false\n").reports("'Perl 5' in [toolchains] is not a valid program name"));
 }
 
 TEST(recipe, a_toolchain_names_the_recipe_that_builds_it)

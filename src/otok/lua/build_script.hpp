@@ -156,6 +156,8 @@ struct build_output
     std::map<std::string, std::string> interpreters;                   // program → the toolchain its script runs under (docs/PLAN.md decision 70)
     std::optional<std::filesystem::path> tree;                         // a tree recipe's installation (build-lua-api.md 8)
     std::vector<std::string> warnings;                                  // otok.warn
+    std::map<std::string, std::filesystem::path> undeclared;           // the builder's: programs of the machine the build ran without
+                                                                        // declaring them, and where (docs/PLAN.md decision 160)
 };
 
 // Whether the script defines the global function `name` (its top level only defines functions,

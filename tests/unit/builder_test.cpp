@@ -37,6 +37,10 @@
 #include "otok/version/constraint.hpp"
 #include "test_util.hpp"
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 using namespace otok;
 
 // Every build of the test process (builder_test, host_target_test, commands_test) skips the check of the sandbox's exits,
@@ -161,7 +165,7 @@ public:
         p.identity["fake"] = t_.version;
         p.description = "the fake toolchain " + t_.version;
         p.toolchain.env = t_.env;
-        p.toolchain.env["PATH"] = "";
+        if (!p.toolchain.env.contains("PATH")) p.toolchain.env["PATH"] = "";
         p.toolchain.cflags = {"-fake"};
         // a slice of both configurations: the flags of each (build-lua-api.md 3.6)
         if (spec.both) p.toolchain.configurations = {{"release", {{"-O2"}, {"-O2"}, {}}}, {"debug", {{"-O0"}, {"-O0"}, {}}}};
@@ -1181,15 +1185,15 @@ TEST_F(builder_test, passes_the_standards)
         text.replace(text.find("[deps.a]"), 0, "c-standard = 99\ncxx-standard = " + standard + "\n");
         project.write("otok.toml", text);
     };
-    std::string const checks = "    local flag = '-std=c++' .. slice.cxx_standard\n"
+    std::string const checks = "    local flag = '-std=gnu++' .. slice.cxx_standard\n"
                                "    assert(slice.toolchain.cxxflags[#slice.toolchain.cxxflags] == flag)\n"
                                "    assert(slice.toolchain.env.CXXFLAGS:find(flag, 1, true))\n"
                                "    assert(slice.c_standard == 99)\n"
-                               "    assert(slice.toolchain.cflags[#slice.toolchain.cflags] == '-std=c99')\n"
-                               "    assert(slice.toolchain.env.CFLAGS:find('-std=c99', 1, true))\n"
+                               "    assert(slice.toolchain.cflags[#slice.toolchain.cflags] == '-std=gnu99')\n"
+                               "    assert(slice.toolchain.env.CFLAGS:find('-std=gnu99', 1, true))\n"
                                // CMake's Objective-C takes C's standard, its assembly none
                                "    local tc = otok.read(otok.cmake_toolchain())\n"
-                               "    assert(tc:match('CMAKE_OBJC_FLAGS_INIT \"([^\"]*)\"'):find('-std=c99', 1, true))\n"
+                               "    assert(tc:match('CMAKE_OBJC_FLAGS_INIT \"([^\"]*)\"'):find('-std=gnu99', 1, true))\n"
                                "    assert(tc:match('CMAKE_OBJCXX_FLAGS_INIT \"([^\"]*)\"'):find(flag, 1, true))\n"
                                "    assert(not tc:match('CMAKE_ASM_FLAGS_INIT \"([^\"]*)\"'):find('-std=', 1, true))\n";
     write_recipe("b", "2.0", build_lua("b", checks), options_of_b);
@@ -2317,6 +2321,101 @@ TEST_F(builder_test, builds_without_the_sandbox_when_asked)
     EXPECT_NE(err.str().find("warning: the sandbox is off (--no-sandbox"), std::string::npos) << err.str();
 }
 
+// the scripts of a slice's bin (docs/PLAN.md decisions 159 and 160): a toolchain's program, a make with the jobserver as it
+// takes it, a script by its interpreter, a program of the machine with its call recorded
+TEST(builder, writes_the_launchers_of_a_slice)
+{
+    EXPECT_EQ(detail::program_launcher({"/opt/make 4.4/bin/make", {}, jobserver_protocol::named}),
+        "#!/bin/sh\n# A program of this build's toolchains, written by otok (docs/PLAN.md decision 160): /opt/make 4.4/bin/make\n"
+        "exec '/opt/make 4.4/bin/make' \"$@\"\n");
+    std::string const old = detail::program_launcher({"/usr/bin/make", {}, jobserver_protocol::descriptors});
+    EXPECT_NE(old.find("exec 3<>\"$fifo\" 4<>\"$fifo\"\n    MAKEFLAGS=\"$jobs --jobserver-auth=3,4\"\n"), std::string::npos) << old;
+    EXPECT_TRUE(old.ends_with("exec '/usr/bin/make' \"$@\"\n")) << old;
+    std::string const oldest = detail::program_launcher({"/usr/bin/make", {}, jobserver_protocol::old_descriptors});
+    EXPECT_NE(oldest.find("MAKEFLAGS=\"-j --jobserver-fds=3,4\"\n"), std::string::npos) << oldest;
+    EXPECT_NE(detail::program_launcher({"/it's/make"}).find("exec '/it'\\''s/make' \"$@\"\n"), std::string::npos);
+    EXPECT_TRUE(detail::program_launcher({"/c/meson/meson.py", "/c/python/bin/python3"}).ends_with("exec '/c/python/bin/python3' '/c/meson/meson.py' \"$@\"\n"));
+    EXPECT_EQ(detail::program_launcher({"/usr/bin/perl", {}, jobserver_protocol::none, "perl", "/w/work/bin/.undeclared"}),
+        "#!/bin/sh\n# A program of the machine that the recipe does not declare in [toolchains], written by otok (docs/PLAN.md\n"
+        "# decision 160): /usr/bin/perl, its call recorded\necho 'perl' >> '/w/work/bin/.undeclared'\nexec '/usr/bin/perl' \"$@\"\n");
+    detail::launcher_spec unused;
+    unused.unused = "perl";
+    EXPECT_EQ(detail::program_launcher(unused), "#!/bin/sh\n# A program the recipe does not use, written by otok (docs/PLAN.md decision 162)\n"
+        "echo 'otok: perl: this build does not use it ([toolchains] perl = false in its recipe)' >&2\nexit 127\n");
+    EXPECT_EQ(std::vector<std::string>(detail::companion_programs("cmake").begin(), detail::companion_programs("cmake").end()),
+        (std::vector<std::string>{"cpack", "ctest"}));
+    EXPECT_TRUE(detail::companion_programs("perl").empty());
+    EXPECT_EQ(std::vector<std::string>(detail::program_aliases("make").begin(), detail::program_aliases("make").end()),
+        (std::vector<std::string>{"gmake"}));
+    EXPECT_TRUE(detail::program_aliases("cmake").empty());
+}
+
+#ifndef _WIN32
+
+// the script run: an older make gets the fifo as descriptors 3 and 4 and MAKEFLAGS as it takes them
+TEST(builder, runs_an_older_make_with_the_jobserver)
+{
+    test::temp_dir dir;
+    std::filesystem::create_directories(dir.path() / "with space");
+    std::filesystem::path const fifo = dir.path() / "with space" / "jobserver";
+    ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+    // what make sees: MAKEFLAGS, whether descriptors 3 and 4 are the fifo (the test's process may have others there), its
+    // arguments
+    std::filesystem::path const fake = dir.path() / "make";
+    std::ofstream{fake, std::ios::binary} << "#!/bin/sh\nprintf '%s|' \"$MAKEFLAGS\"\n"
+                                             "inode() { ls -iLd \"$1\" 2>/dev/null | awk '{ print $1 }'; }\n"
+                                             "fifo=$(inode \"$FIFO\")\n"
+                                             "if [ \"$(inode /dev/fd/3)\" = \"$fifo\" ]; then printf 'fd3|'; fi\n"
+                                             "if [ \"$(inode /dev/fd/4)\" = \"$fifo\" ]; then printf 'fd4|'; fi\n"
+                                             "printf '%s|' \"$@\"\n";
+    std::filesystem::path const script = dir.path() / "launcher";
+    std::filesystem::path const record = dir.path() / ".undeclared";
+    auto const run = [&](jobserver_protocol protocol, std::string const& makeflags, std::string const& recorded = {}) {
+        std::ofstream{script, std::ios::binary} << detail::program_launcher({fake, {}, protocol, recorded, record});
+        std::filesystem::permissions(fake, std::filesystem::perms::owner_all);
+        std::filesystem::permissions(script, std::filesystem::perms::owner_all);
+        auto exit = run_process({{path_to_utf8(script), "all", "a b"}, {{"PATH", "/usr/bin:/bin"}, {"MAKEFLAGS", makeflags}, {"FIFO", path_to_utf8(fifo)}}, dir.path(), {}, true});
+        EXPECT_TRUE(exit && exit->success());
+        return exit ? exit->output : std::string{};
+    };
+    std::string const named = "-j7 --jobserver-auth=fifo:" + path_to_utf8(fifo);
+    EXPECT_EQ(run(jobserver_protocol::descriptors, named), "-j7 --jobserver-auth=3,4|fd3|fd4|all|a b|");
+    EXPECT_EQ(run(jobserver_protocol::old_descriptors, named), "-j --jobserver-fds=3,4|fd3|fd4|all|a b|");
+    EXPECT_EQ(run(jobserver_protocol::named, named), named + "|all|a b|");
+    // a jobserver given already as descriptors (by an older make before it) stays
+    EXPECT_EQ(run(jobserver_protocol::descriptors, "-j3 --jobserver-auth=3,4"), "-j3 --jobserver-auth=3,4|all|a b|");
+    // the machine's make, undeclared: each call recorded
+    EXPECT_FALSE(std::filesystem::exists(record));
+    EXPECT_EQ(run(jobserver_protocol::descriptors, named, "make"), "-j7 --jobserver-auth=3,4|fd3|fd4|all|a b|");
+    EXPECT_EQ(run(jobserver_protocol::descriptors, named, "make"), "-j7 --jobserver-auth=3,4|fd3|fd4|all|a b|");
+    EXPECT_EQ(read_file(record).value_or("?"), "make\nmake\n");
+}
+
+// a program of the machine that a build runs by name without declaring it: run through the slice's script, which records the
+// call, and named by a warning of install, also when the slice comes from the cache (docs/PLAN.md decision 160)
+TEST_F(builder_test, tells_of_programs_of_the_machine_a_build_runs_undeclared)
+{
+    test::temp_dir machine;
+    std::ofstream{machine.path() / "perl", std::ios::binary} << "#!/bin/sh\nexit 0\n";
+    std::filesystem::permissions(machine.path() / "perl", std::filesystem::perms::owner_all);
+    toolchain.env = {{"PATH", path_to_utf8(machine.path()) + ":/usr/bin:/bin"}};
+    write_recipe("b", "2.0", build_lua("b", "    otok.run{ 'perl', '-e', '1' }\n"), options_of_b);
+    std::string const warning = "the build of b ran programs of this machine that its recipe does not declare in [toolchains]: perl ('"
+        + path_to_utf8(machine.path().generic_u8string()) + "/perl')";
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_NE(err.str().find("warning: " + warning), std::string::npos) << err.str();
+    EXPECT_EQ(err.str().find("the build of a "), std::string::npos) << err.str();
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_NE(err.str().find("warning: " + warning), std::string::npos) << err.str();
+
+    // one the recipe does not use (docs/PLAN.md decision 162): not found, whatever the machine has, and nothing to tell
+    write_recipe("b", "2.0", build_lua("b", "    assert(not pcall(otok.run, { 'perl', '-e', '1' }))\n"), options_of_b + "[toolchains]\nperl = false\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_EQ(err.str().find("ran programs of this machine"), std::string::npos) << err.str();
+}
+
+#endif
+
 #ifdef __linux__
 
 // Linux without bwrap in PATH: never unisolated unless asked (docs/PLAN.md decision 103)
@@ -2327,8 +2426,9 @@ TEST_F(builder_test, refuses_unisolated_builds)
     project.write("otok.toml", "[otok]\nformat = 1\n[native]\nplatforms = [\"native\"]\nconfigurations = [\"debug\", \"release\"]\n"
                                "[deps.a]\nrecipe = { path = \"recipes/a\" }\n[deps.b]\nrecipe = { path = \"recipes/b\" }\n");
     EXPECT_EQ(run({"install"}), 1);
-    std::string const message = "builds cannot be isolated on this host (bwrap (bubblewrap) was not found in PATH); to build without the "
-                                "sandbox, give --no-sandbox, set OTOK_SANDBOX=0 or 'sandbox = false' in config.toml";
+    std::string const message = "builds cannot be isolated on this host: bwrap (bubblewrap) was not found in PATH\n"
+                                "install bubblewrap with the system's packages ('sudo apt install bubblewrap' on Debian and Ubuntu)\n"
+                                "or build without the sandbox, unisolated: --no-sandbox, OTOK_SANDBOX=0 or 'sandbox = false' in config.toml";
     EXPECT_NE(err.str().find(message), std::string::npos) << err.str();
     EXPECT_EQ(err.str().find(message), err.str().rfind(message)) << err.str();
     ASSERT_EQ(run({"install", "--no-sandbox"}), 0) << err.str();

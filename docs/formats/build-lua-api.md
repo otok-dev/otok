@@ -121,7 +121,7 @@ A read-only table. Paths are absolute, with `/` as separator on every host.
 | `ar`, `ranlib`, `strip`, `nm` | path | Binary tools. |
 | `install_name_tool` | path or empty | Where dynamic libraries need `@rpath/` install names (dynamic `apple` slices, 8): the tool that sets them; empty elsewhere. |
 | `rpath` | string | The `RUNPATH` entry by which a dynamic library finds the other libraries of its slice, in the directory it is in: `$ORIGIN` in dynamic slices of targets whose libraries are ELF shared objects (`linux`), empty elsewhere (macOS has `@rpath/` install names, Windows looks beside the DLL, Android's loader finds an app's libraries by name). The helpers set it (6.2); a recipe that links with its own makefiles sets it itself. |
-| `cflags`, `cxxflags`, `ldflags` | array of strings | Target, sysroot, deployment and reproducibility flags (`-ffile-prefix-map`; `-fPIC` on Linux and Android, where a static library may end up inside a dynamic one, `otok-toml.md` 5), then the configuration's (`-O2 -DNDEBUG` / `-O0 -g`; MSVC `/O2 /DNDEBUG /MD` / `/Od /Z7 /MDd`), then in `cxxflags` the C++ standard's (`-std=c++23`, MSVC `/std:c++latest`; `otok-toml.md` 5.1), then in `ldflags` of a dynamic slice those hiding the static libraries inside it (`-Wl,--exclude-libs,libssl.a:libcrypto.a`, `-Wl,-load_hidden,<archive>`; `otok-toml.md` 5.2), then the defines of the dependencies' products (`-DLZMA_API_STATIC`; 4) in `cflags` and `cxxflags`, then the project's (`otok-toml.md` 4.3). A build linking with its own commands passes `ldflags` to them before its libraries. |
+| `cflags`, `cxxflags`, `ldflags` | array of strings | Target, sysroot, deployment and reproducibility flags (`-ffile-prefix-map`; `-fPIC` on Linux and Android, where a static library may end up inside a dynamic one, `otok-toml.md` 5), then the configuration's (`-O2 -DNDEBUG` / `-O0 -g`; MSVC `/O2 /DNDEBUG /MD` / `/Od /Z7 /MDd`), then in `cxxflags` the C++ standard's (`-std=gnu++23`, MSVC `/std:c++latest`; `otok-toml.md` 5.1), then in `ldflags` of a dynamic slice those hiding the static libraries inside it (`-Wl,--exclude-libs,libssl.a:libcrypto.a`, `-Wl,-load_hidden,<archive>`; `otok-toml.md` 5.2), then the defines of the dependencies' products (`-DLZMA_API_STATIC`; 4) in `cflags` and `cxxflags`, then the project's (`otok-toml.md` 4.3). A build linking with its own commands passes `ldflags` to them before its libraries. |
 | `driver_flags` | array of strings | The flags that choose the machine the compiler builds for, which belong to the compiler's command itself: a build system that passes the compiler only some of `cflags` or `ldflags` still builds for the slice with `cc` or `cxx` followed by them. They are also the first of `cflags` and `cxxflags`, and of `ldflags` when the target gives link flags, so build systems that take the compiler and the flags apart see what they always saw. Android `--target=<triple>` (3.3), Apple `-target <triple> -isysroot <sdk_path>` (3.2), clang-cl `--target=<triple>` (3.4); empty where the compiler builds for the slice without them (`linux`, MSVC). `otok.autotools` and `otok.make` put them into `CC` and `CXX` (6.2). |
 | `env` | table | The environment `otok.run` starts processes with (section 5): `CC`, `CXX`, `AR`, `RANLIB`, `CFLAGS`, `CXXFLAGS`, `LDFLAGS`, `PATH`, … |
 
@@ -260,7 +260,19 @@ addition; it is built for the tool slice. `tools` is therefore reserved and cann
   variables, `PATH` made of system directories, the directories of declared toolchains
   (`recipe-toml.md` 13) and `deps.tools.*.bin`, `HOME` (and `USERPROFILE`) and `TMPDIR` (and `TEMP`, `TMP`) pointing into the work directory,
   `LANG=C`, `SOURCE_DATE_EPOCH` and, on Apple, `ZERO_AR_DATE=1` for reproducible archives.
-  `MAKEFLAGS` carries the jobserver. Python gets none of the user's modules: `PYTHONNOUSERSITE=1`, and no
+  `MAKEFLAGS` carries the jobserver. On macOS and Linux the directory `<work>/bin` comes first in `PATH`, for the
+  programs that the build's own tools run by name (GCC's `lto-wrapper` runs make for an LTO link, configure runs perl
+  and m4, meson runs ninja): a script for each declared toolchain, for the programs a toolchain installs beside its own
+  under the names below (`ctest` and `cpack` beside `cmake`) and for the other names of its program (`gmake` of `make`,
+  `pkgconf` of `pkg-config`, `python3` of `python`, `gm4` of `m4`), running the chosen program
+  (a script by its interpreter); and one for each program of the machine among those tool recipes build that the
+  slice does not declare, `aclocal`, `autoconf`, `autoheader`, `autom4te`, `automake`, `autoreconf`, `bison`,
+  `cmake`, `cpack`, `ctest`, `flex`, `gm4`, `gmake`, `gperf`, `lex`, `libtool`, `libtoolize`, `m4`, `make`, `meson`,
+  `nasm`, `ninja`, `perl`, `pkg-config`, `pkgconf`, `python`, `python3`, `yacc`, `yasm`, which records the call and
+  runs that program; otok names those the build ran (`recipe-toml.md` 13). A name the recipe gives as `false` in
+  `[toolchains]` runs a script that fails as a program not found does. A make, declared or not, gets the jobserver
+  as it takes it: before one older than 4.4 its script opens the fifo of `MAKEFLAGS` as descriptors 3 and 4 (6.2), and
+  `MAKE` names the script `make`. Python gets none of the user's modules: `PYTHONNOUSERSITE=1`, and no
   `PYTHONPATH` or `PYTHONHOME`, which an environment captured from the user's (Visual Studio's on Windows) would
   bring. The targets that build for the machine's own system start from nothing of the user's too: in `linux` the
   `PATH` is the directories of its compilers, then `/usr/bin:/bin:/usr/sbin:/sbin`; in `windows/msvc` and
@@ -322,7 +334,8 @@ otok on Windows; ninja 1.13 and later; otok checks `--version` once per program 
 without `-j`. On macOS and Linux, an older GNU make that `otok.make` or `otok.autotools` runs itself gets it too, as
 a make before 4.4 takes it from its parent: the jobserver's fifo as descriptors 3 and 4, and `MAKEFLAGS`
 `-j<n> --jobserver-auth=3,4` (make 4.2 and 4.3) or `-j --jobserver-fds=3,4` (before 4.2, such as the make 3.81 of
-macOS); one that `cmake --build` runs does not, since CMake need not pass descriptors on. The jobserver is the slice's own, which otok fills while all its tokens are in use. Any
+macOS); one that `cmake --build` runs does not, since CMake need not pass descriptors on. A make that another program
+runs from `MAKEFLAGS` as it is goes through the script of 5, which opens them the same way. The jobserver is the slice's own, which otok fills while all its tokens are in use. Any
 other tool runs without `MAKEFLAGS`, and `make` gets `-j <n>`, `cmake --build` `--parallel <n>`: the jobs the slice
 may have when the command starts, at most `slice.jobs`, but at least half of `jobs` (5.8 of `DESIGN.md`) with
 the slice's own, or `slice.jobs` when that is fewer: the command waits until as many are free (docs/PLAN.md decision 123),
@@ -351,11 +364,11 @@ prefixes of other package managers (`CMAKE_IGNORE_PREFIX_PATH`: `/usr/local`, `/
 
 The standards (`slice.cxx_standard`, `slice.c_standard`, `otok-toml.md` 5.1), when the target has them, are
 passed as each build system takes them, so none adds a standard of its own after otok's flag: `otok.cmake`
-defines `CMAKE_CXX_STANDARD=<n>`, `CMAKE_CXX_STANDARD_REQUIRED=ON` and `CMAKE_CXX_EXTENSIONS=OFF`, and the
+defines `CMAKE_CXX_STANDARD=<n>`, `CMAKE_CXX_STANDARD_REQUIRED=ON` and `CMAKE_CXX_EXTENSIONS=ON` (the GNU dialect of the flag), and the
 same `CMAKE_C_*` (`90` for C89) (a project's `CMakeLists.txt` that sets them itself still wins in its own
-targets); `otok.meson` sets the options `cpp_std=c++<n>` and `c_std=c<n>` (with MSVC, whose meson knows them so,
+targets); `otok.meson` sets the options `cpp_std=gnu++<n>` and `c_std=gnu<n>` (with MSVC, `c++<n>` and `c<n>`, whose meson knows them so,
 `c++latest` and `clatest` for 23 and later, and no `c_std` for C89 and C99), and fails when the recipe's
-`options` give another; `otok.b2` adds the property `cxxstd=<n>`, and fails when the recipe's `args` have
+`options` give another; `otok.b2` adds the properties `cxxstd=<n>` and, unless `args` have one, `cxxstd-dialect=gnu`, and fails when the recipe's `args` have
 another `cxxstd=`. A recipe that chooses a standard itself takes `slice.cxx_standard` or `slice.c_standard`
 when it is set. `otok.autotools`, `otok.make` and `otok.run` have the flags in `CXXFLAGS` and `CFLAGS` only.
 

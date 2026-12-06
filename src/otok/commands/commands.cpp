@@ -1439,6 +1439,17 @@ bool build_project(parsed_command const& cmd, project& p, lock_file const& lock,
         else warn(ctx, e);
     }
     if (ctx.nested && !exported.empty()) return false;
+    // programs of the machine the builds ran undeclared (docs/PLAN.md decision 160): an error for a recipe otok publish publishes
+    bool undeclared_refused = false;
+    for (auto const& [recipe_sha256, message] : undeclared_program_problems(*built)) {
+        if (ctx.nested && ctx.built_here.contains(recipe_sha256)) {
+            diags.error({}, message);
+            undeclared_refused = true;
+        } else {
+            warn(ctx, message);
+        }
+    }
+    if (undeclared_refused) return false;
 
     std::ostream nothing{nullptr};  // an install for another command: the packages of its temporary project are its own business
     // ... but the display it shares shows that it is under way: packaging the libraries of a large recipe for every

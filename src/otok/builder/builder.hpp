@@ -16,6 +16,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -215,6 +216,11 @@ std::string package_key(std::string const& library, bool tool);
 // error of `otok publish`.
 std::vector<std::string> hidden_export_problems(resolution const& r, std::size_t configuration, std::span<built_package const> built);
 
+// The programs of the machine that the built slices ran without their recipes declaring them (docs/PLAN.md decision 160):
+// for each package that did, its recipe's SHA-256 and a message. A warning, and an error of `otok publish` for the recipes it
+// publishes.
+std::vector<std::pair<std::string, std::string>> undeclared_program_problems(std::span<built_package const> built);
+
 // The canonical description of a key (cache-key.md 3) and its SHA-256.
 std::string key_text(std::map<std::string, std::string> const& inputs);
 
@@ -234,6 +240,33 @@ namespace detail {
 // those paths (resolved, through the drives when the slice's paths are on them: `virtual_paths`); an error naming the first
 // path it cannot write so (cache.md 6.2: the entry would be damaged, so it is never made).
 result<std::string> write_result(build_output const& out, std::filesystem::path const& slice_prefix, bool virtual_paths = false);
+
+// POSIX: a script of `<work>/bin`, first in the slice's PATH, that runs a program for the programs of the build that run it
+// by name (docs/PLAN.md decisions 159 and 160).
+struct launcher_spec
+{
+    std::filesystem::path program;
+    std::filesystem::path interpreter{};                         // a script's (decision 70); empty: the program runs itself
+    jobserver_protocol protocol = jobserver_protocol::none;       // a make's: before an older one the fifo of MAKEFLAGS is
+                                                                  // opened as descriptors 3 and 4, MAKEFLAGS as inherit_jobserver gives it
+    std::string recorded_as{};                                    // not empty: a program of the machine the slice does not
+    std::filesystem::path record{};                               // declare, its name appended to `record` at each call
+    std::string unused{};                                         // not empty: `[toolchains] <unused> = false`, which runs
+                                                                  // nothing and fails as a program not found (decision 162)
+};
+std::string program_launcher(launcher_spec const& launcher);
+
+// The programs of the machine that recipes take from tool recipes, which a build that does not declare them finds through a
+// recording script (decision 160): perl, python, m4, make, cmake and others.
+std::span<std::string const> recipe_programs();
+
+// The programs of that list a toolchain installs beside its own under other names: ctest and cpack beside cmake, python3
+// beside python.
+std::span<std::string const> companion_programs(std::string_view toolchain);
+
+// The other names of a toolchain's program, which run it when nothing beside it has them: gmake of make, pkgconf of
+// pkg-config, python3 of python, gm4 of m4.
+std::span<std::string const> program_aliases(std::string_view toolchain);
 
 }  // namespace detail
 

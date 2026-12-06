@@ -422,7 +422,10 @@ host_sandbox find_host_sandbox([[maybe_unused]] env_vars const& env)
     return {host_sandbox::mechanism::seatbelt, "/usr/bin/sandbox-exec", {}, {}};
 #elif defined(__linux__)
     auto bwrap = find_program("bwrap", env, "/");
-    if (!bwrap) return {host_sandbox::mechanism::none, {}, "bwrap (bubblewrap) was not found in PATH", {}};
+    if (!bwrap) {
+        return {host_sandbox::mechanism::none, {}, "bwrap (bubblewrap) was not found in PATH", {},
+            "install bubblewrap with the system's packages ('sudo apt install bubblewrap' on Debian and Ubuntu)"};
+    }
     // the namespaces of a build, with nothing else
     process_spec probe;
     probe.argv = {path_to_utf8(*bwrap)};
@@ -430,10 +433,22 @@ host_sandbox find_host_sandbox([[maybe_unused]] env_vars const& env)
     probe.argv.push_back("/bin/true");
     probe.env = env;
     probe.cwd = "/";
+    // what bwrap says goes into the message
+    std::error_code ec;
+    probe.log = fs::temp_directory_path(ec) / ("otok-bwrap-" + std::to_string(current_process_id()) + ".txt");
     auto made = run_process(probe);
+    std::string said = read_file(probe.log).value_or("");
+    fs::remove(probe.log, ec);
     if (!made || !made->success()) {
-        std::string const why = made ? describe_exit(*made) : made.error().message;
-        return {host_sandbox::mechanism::none, {}, "'" + path_to_utf8(*bwrap) + "' cannot make a sandbox here (" + why + ")", {}};
+        std::string why = made ? describe_exit(*made) : made.error().message;
+        while (!said.empty() && (said.back() == '\n' || said.back() == '\r')) said.pop_back();
+        if (std::size_t const last = said.rfind('\n'); last != std::string::npos) said.erase(0, last + 1);
+        if (!said.empty()) why += ": " + said;
+        std::error_code exists_ec;
+        bool const in_container = fs::exists("/.dockerenv", exists_ec) || fs::exists("/run/.containerenv", exists_ec);
+        std::string const restricted = read_file("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").value_or("");
+        return {host_sandbox::mechanism::none, {}, "'" + path_to_utf8(*bwrap) + "' cannot make a sandbox here (" + why + ")", {},
+            detail::bubblewrap_hint(restricted, in_container)};
     }
     return {host_sandbox::mechanism::bubblewrap, *bwrap, {}, {}};
 #elif defined(_WIN32)
@@ -718,6 +733,23 @@ result<double> sandbox_exit_cost([[maybe_unused]] host_sandbox const& host, [[ma
 #else
     return 0.0;
 #endif
+}
+
+std::string detail::bubblewrap_hint(std::string_view restricted, bool in_container)
+{
+    // a container's own seccomp and capabilities refuse the namespaces whatever its host allows: the container is the isolation
+    if (in_container) {
+        return "otok runs in a container, which keeps bwrap from making namespaces unless it runs with seccomp and AppArmor "
+               "unconfined; the container itself can be the isolation";
+    }
+    while (!restricted.empty() && (restricted.back() == '\n' || restricted.back() == '\r' || restricted.back() == ' ')) restricted.remove_suffix(1);
+    // Ubuntu 24.04 lets only programs with an AppArmor profile make them, and its bwrap has none (24.10 and later give it one)
+    if (restricted == "1") {
+        return "AppArmor restricts unprivileged user namespaces on this system (kernel.apparmor_restrict_unprivileged_userns = 1), "
+               "as Ubuntu 24.04 does; give bwrap an AppArmor profile that allows them: "
+               "https://otok-dev.github.io/start/install-details/#ubuntu-2404-and-apparmor";
+    }
+    return {};
 }
 
 std::wstring detail::object_scope_of(fs::path const& work)

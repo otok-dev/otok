@@ -244,6 +244,7 @@ struct recipe
     // no slices, products without libraries (recipe-toml.md 12.1).
     bool delivers_sources = false;
     std::vector<toolchain_requirement> toolchains;
+    std::vector<std::string> unused_programs;    // `[toolchains] <name> = false`: programs the build does not use, which it finds none of (13)
     std::vector<std::string> programs;           // `[tool] programs` (recipe-toml.md 3.1); empty: not a tool recipe
     std::vector<product_link> tool_link_libraries;   // `[tool] link.libraries`: the system libraries the programs load
     std::vector<product_link> tree_link_libraries;   // `[tree] link.libraries`: those the binaries of a tree load (recipe-toml.md 3.2)

@@ -1528,6 +1528,13 @@ void recipe_reader::toolchains(toml_table& root, recipe& r)
             t->error(req.where, "the program " + in_quotes(name) + " of [toolchains] is in the 'toolchains' of a dependency too");
             continue;
         }
+        // false: a program the build does not use, which it then finds none of (recipe-toml.md 13, docs/PLAN.md decision 162)
+        if (auto const* b = node->as_boolean()) {
+            if (b->get()) t->error(req.where, t->describe(name) + " can be false only (the build does not use it): a toolchain it needs is "
+                "a version constraint or a table");
+            else r.unused_programs.push_back(name);
+            continue;
+        }
         auto const read_constraint = [&](toml_table& table, std::string_view key, std::string const& text) {
             auto c = version_constraint::parse(text);
             if (c) req.version = std::move(*c);
@@ -1561,7 +1568,7 @@ void recipe_reader::toolchains(toml_table& root, recipe& r)
             }
             tt->finish();
         } else {
-            t->error(req.where, t->describe(name) + " must be a version constraint or a table { version, targets, when, default-recipe }");
+            t->error(req.where, t->describe(name) + " must be a version constraint, a table { version, targets, when, default-recipe } or false");
             continue;
         }
         if (!known && !req.default_recipe) {

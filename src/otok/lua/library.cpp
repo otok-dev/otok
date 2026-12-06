@@ -495,16 +495,17 @@ int otok_cmake(lua_State* L)
         configure.push_back("-DCMAKE_BUILD_TYPE=" + type);
     }
     configure.push_back(std::string{"-DBUILD_SHARED_LIBS="} + (e.slice.linkage == "dynamic" ? "ON" : "OFF"));
-    // the project's standards (otok-toml.md 5.1): CMake then adds none of its own below them; C89 is CMake's 90
+    // the project's standards (otok-toml.md 5.1): CMake then adds none of its own below them; C89 is CMake's 90; their GNU
+    // dialects, as the flags of the slice (docs/PLAN.md decision 161), which MSVC, without any, ignores
     if (e.slice.c_standard) {
         configure.push_back("-DCMAKE_C_STANDARD=" + std::to_string(*e.slice.c_standard == 89 ? 90 : *e.slice.c_standard));
         configure.push_back("-DCMAKE_C_STANDARD_REQUIRED=ON");
-        configure.push_back("-DCMAKE_C_EXTENSIONS=OFF");
+        configure.push_back("-DCMAKE_C_EXTENSIONS=ON");
     }
     if (e.slice.cxx_standard) {
         configure.push_back("-DCMAKE_CXX_STANDARD=" + std::to_string(*e.slice.cxx_standard));
         configure.push_back("-DCMAKE_CXX_STANDARD_REQUIRED=ON");
-        configure.push_back("-DCMAKE_CXX_EXTENSIONS=OFF");
+        configure.push_back("-DCMAKE_CXX_EXTENSIONS=ON");
     }
     // the libraries find each other beside themselves (build-lua-api.md 6.2)
     if (!e.slice.toolchain.rpath.empty()) configure.push_back("-DCMAKE_INSTALL_RPATH=" + e.slice.toolchain.rpath);
@@ -733,6 +734,8 @@ int otok_b2(lua_State* L)
             if (a.starts_with("cxxstd=") && a != wanted) raise(L, fn + ": the project builds C++" + wanted.substr(7) + ", and args has '" + a + "': take slice.cxx_standard");
         }
         if (std::ranges::find(args, wanted) == args.end()) argv.push_back(wanted);
+        // its GNU dialect, as the flags of the slice (docs/PLAN.md decision 161)
+        if (std::ranges::none_of(args, [](std::string const& a) { return a.starts_with("cxxstd-dialect="); })) argv.push_back("cxxstd-dialect=gnu");
     }
     std::ranges::copy(args, std::back_inserter(argv));
     lua_getfield(L, 1, "targets");

@@ -729,8 +729,8 @@ name = "Updates"
 ## 13. `[toolchains]`
 
 Programs the build runs besides the platform's compiler. Keys are program names (3.1): one built by a
-recipe (`default-recipe`, 13.1), or, without it, one of the names below, found installed. Values are a constraint string
-or a table:
+recipe (`default-recipe`, 13.1), or, without it, one of the names below, found installed. Values are a constraint string,
+a table, or `false` for a program the build does not use (below):
 
 ```toml
 [toolchains]
@@ -791,9 +791,20 @@ A newer otok may add names without changing the API.
   `toolchain 'meson' (>= 1.5), needed by 'dav1d': not found in PATH`,
   `toolchain 'cmake' (>= 3.25), needed by 'x': found 3.22.1 at '/usr/bin/cmake'`.
 - **Use.** The chosen program is `slice.toolchains.<name>` (`build-lua-api.md` 3), and its directory
-  is in the `PATH` of the build (`build-lua-api.md` 5). The helpers run the chosen programs and fail
+  is in the `PATH` of the build (`build-lua-api.md` 5); on macOS and Linux the programs the build's own tools run by
+  name find it before anything of the machine. The helpers run the chosen programs and fail
   when the recipe does not declare what they run (`build-lua-api.md` 6.2). The versions found are
   part of the slice key (`cache-key.md` 3), so a new version of a tool rebuilds what it built.
+- **Undeclared.** A program of the machine that tool recipes build (perl, python, m4, bison, flex, nasm, make, cmake,
+  ninja, meson, pkg-config, autoconf and their kin), run by the build without being declared, is noted on macOS and
+  Linux (`build-lua-api.md` 5): a warning of `otok install`, an error of `otok publish` for the recipes it publishes.
+  Its version is in no key.
+- **Not used.** `perl = false` says the build does not use the program: on macOS and Linux it finds none, whatever
+  the machine has (the name runs a script that fails as a program not found does, exit code 127), and nothing is noted.
+  For the probes of configure scripts and build systems that look for a program the recipe's options leave unused
+  (ffmpeg's `perl -v` for its documentation, meson's and autoconf's pkg-config without modules to find). Any program
+  name, not only those of the table; not with `when`. Not a toolchain: no `slice.toolchains.<name>`, nothing in the key
+  but the recipe's own hash.
 
 A toolchain without `default-recipe` is found installed, as above. Only a recipe not published may name one:
 `otok publish` and `otok index-check` refuse it (`index.md` 9), so that what builds for the

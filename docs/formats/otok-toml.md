@@ -923,11 +923,13 @@ resolution fails, naming them. With a standard, given or chosen:
 - the recipes must allow it: `[recipe] cxx-standard` and `c-standard` (`recipe-toml.md` 3) are constraints
   such as `">= 17"`, and a standard outside one fails resolution, before anything is fetched;
 - the compiler's flag for it comes after otok's flags and before the project's, in
-  `slice.toolchain.cxxflags` or `cflags` (`build-lua-api.md` 3.1), so every build system gets it: `-std=c++23`,
-  `-std=c11`; MSVC `/std:c++14`, `/std:c++17`, `/std:c++20`, `/std:c++latest` for 23 and later, `/std:c11`,
+  `slice.toolchain.cxxflags` or `cflags` (`build-lua-api.md` 3.1), so every build system gets it, in its GNU
+  dialect, as GCC and Clang take it without a flag (`asm` and their other extensions stay keywords): `-std=gnu++23`,
+  `-std=gnu11`; MSVC `/std:c++14`, `/std:c++17`, `/std:c++20`, `/std:c++latest` for 23 and later, `/std:c11`,
   `/std:c17`, `/std:clatest` for C23, and no flag for C89 and C99, which MSVC's C without one is;
 - the helpers pass it as each build system takes it (`CMAKE_CXX_STANDARD`, `CMAKE_C_STANDARD` (`90` for
-  C89), meson's `cpp_std` and `c_std`, b2's `cxxstd`; `build-lua-api.md` 6.2), so none adds another after
+  C89) with `CMAKE_CXX_EXTENSIONS` and `CMAKE_C_EXTENSIONS` on, meson's `cpp_std` and `c_std`, b2's `cxxstd` and
+  `cxxstd-dialect=gnu`; `build-lua-api.md` 6.2), so none adds another after
   it; `build.lua` reads them as `slice.cxx_standard` and `slice.c_standard`;
 - it is part of the slice key (`cache-key.md` 3).
 

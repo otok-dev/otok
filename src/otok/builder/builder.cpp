@@ -43,7 +43,7 @@ namespace {
 
 // Bumped when the meaning of a key changes, or when otok changes what it gives builds (cache-key.md 2).
 constexpr char const* key_format = "1";
-constexpr char const* toolchain_profile_version = "11";  // 2: -DNDEBUG, /MD, -ffile-prefix-map; 3: /Z7, @rpath install names; 4: CMake MSVC settings; 5: $ORIGIN in RUNPATH; 6: --build of configure; 7: relocated .pc files; 8: the windows target's -fuse-ld, -Wno-register; 9: the native target's clean environment and CMake searches; 10: CMake's OBJC, OBJCXX and ASM flags; 11: the static archives inside dynamic slices hidden, -fPIC on Linux
+constexpr char const* toolchain_profile_version = "12";  // 2: -DNDEBUG, /MD, -ffile-prefix-map; 3: /Z7, @rpath install names; 4: CMake MSVC settings; 5: $ORIGIN in RUNPATH; 6: --build of configure; 7: relocated .pc files; 8: the windows target's -fuse-ld, -Wno-register; 9: the native target's clean environment and CMake searches; 10: CMake's OBJC, OBJCXX and ASM flags; 11: the static archives inside dynamic slices hidden, -fPIC on Linux; 12: the GNU dialects of the C and C++ standards (-std=gnu11, -std=gnu++17)
 
 // 1980-01-01, the earliest time zip archives can store (build-lua-api.md 5).
 constexpr char const* source_date_epoch = "315532800";
@@ -123,6 +123,27 @@ constexpr char path_list_separator = ';';
 #else
 constexpr char path_list_separator = ':';
 #endif
+
+// The file of `<work>/bin` where the scripts of the machine's programs a slice does not declare record their calls
+// (docs/PLAN.md decision 160).
+constexpr char const* undeclared_record = ".undeclared";
+
+#ifndef _WIN32
+// Puts a directory first in PATH.
+void prepend_to_path(env_vars& env, fs::path const& dir)
+{
+    std::string& path = env["PATH"];
+    path = path_to_utf8(dir) + (path.empty() ? "" : std::string(1, path_list_separator) + path);
+}
+#endif
+
+// A word of a POSIX shell script, in single quotes.
+std::string shell_word(std::string_view text)
+{
+    std::string out = "'";
+    for (char c : text) out += c == '\'' ? std::string{"'\\''"} : std::string(1, c);
+    return out + "'";
+}
 
 // Adds a directory to the end of PATH, unless it is in it already.
 void append_to_path(env_vars& env, fs::path const& dir)
@@ -436,6 +457,85 @@ std::map<std::string, std::string> read_key(fs::path const& file)
 
 }  // namespace
 
+std::string detail::program_launcher(launcher_spec const& l)
+{
+    std::string const path = path_to_utf8(l.program.generic_u8string());
+    std::string text = "#!/bin/sh\n";
+    if (!l.unused.empty()) {
+        // as a shell says of a program it does not find, so that configure's probes take it for absent
+        return text + "# A program the recipe does not use, written by otok (docs/PLAN.md decision 162)\n"
+                      "echo " + shell_word("otok: " + l.unused + ": this build does not use it ([toolchains] " + l.unused + " = false in its recipe)")
+            + " >&2\nexit 127\n";
+    }
+    if (l.recorded_as.empty()) {
+        text += "# A program of this build's toolchains, written by otok (docs/PLAN.md decision 160): " + path + "\n";
+    } else {
+        text += "# A program of the machine that the recipe does not declare in [toolchains], written by otok (docs/PLAN.md\n"
+                "# decision 160): " + path + ", its call recorded\n"
+                "echo " + shell_word(l.recorded_as) + " >> " + shell_word(path_to_utf8(l.record.generic_u8string())) + "\n";
+    }
+    jobserver_protocol const protocol = l.protocol;
+    if (protocol == jobserver_protocol::descriptors || protocol == jobserver_protocol::old_descriptors) {
+        // the jobserver as a make before 4.4 takes it from its parent: the fifo as descriptors 3 and 4 (inherit_jobserver)
+        std::string const flags = protocol == jobserver_protocol::old_descriptors ? "-j --jobserver-fds=3,4" : "$jobs --jobserver-auth=3,4";
+        text += "# a GNU make before 4.4: the jobserver through descriptors 3 and 4, not the fifo MAKEFLAGS names\n"
+                "case $MAKEFLAGS in\n"
+                "*--jobserver-auth=fifo:*)\n"
+                "    fifo=${MAKEFLAGS#*--jobserver-auth=fifo:}\n"
+                "    jobs=-j\n"
+                "    set -f\n"
+                "    for word in ${MAKEFLAGS%%--jobserver-auth=fifo:*}; do\n"
+                "        case $word in -j[0-9]*) jobs=$word ;; esac\n"
+                "    done\n"
+                "    exec 3<>\"$fifo\" 4<>\"$fifo\"\n"
+                "    MAKEFLAGS=\"" + flags + "\"\n"
+                "    export MAKEFLAGS\n"
+                "    ;;\n"
+                "esac\n";
+    }
+    std::string const run = l.interpreter.empty() ? shell_word(path) : shell_word(path_to_utf8(l.interpreter.generic_u8string())) + " " + shell_word(path);
+    return text + "exec " + run + " \"$@\"\n";
+}
+
+std::span<std::string const> detail::recipe_programs()
+{
+    // what tool recipes build (otok-dev/recipes): languages and macro processors of configure scripts, parser generators,
+    // assemblers, build systems and their parts; never the base system (sh, sed, awk) or the target's compilers and binutils
+    static std::vector<std::string> const names{"aclocal", "autoconf", "autoheader", "autom4te", "automake", "autoreconf", "bison",
+        "cmake", "cpack", "ctest", "flex", "gm4", "gmake", "gperf", "lex", "libtool", "libtoolize", "m4", "make", "meson", "nasm",
+        "ninja", "perl", "pkg-config", "pkgconf", "python", "python3", "yacc", "yasm"};
+    return names;
+}
+
+std::span<std::string const> detail::program_aliases(std::string_view toolchain)
+{
+    static std::map<std::string, std::vector<std::string>, std::less<>> const aliases{
+        {"m4", {"gm4"}},
+        {"make", {"gmake"}},
+        {"pkg-config", {"pkgconf"}},
+        {"python", {"python3"}},
+    };
+    auto const it = aliases.find(toolchain);
+    if (it == aliases.end()) return {};
+    return it->second;
+}
+
+std::span<std::string const> detail::companion_programs(std::string_view toolchain)
+{
+    static std::map<std::string, std::vector<std::string>, std::less<>> const companions{
+        {"bison", {"yacc"}},
+        {"cmake", {"cpack", "ctest"}},
+        {"flex", {"lex"}},
+        {"m4", {"gm4"}},
+        {"make", {"gmake"}},
+        {"pkg-config", {"pkgconf"}},
+        {"python", {"python3"}},
+    };
+    auto const it = companions.find(toolchain);
+    if (it == companions.end()) return {};
+    return it->second;
+}
+
 result<std::string> detail::write_result(build_output const& out, fs::path const& slice_prefix, bool virtual_paths)
 {
     // as build_script checks the paths build.lua returns, which are in this form: resolved, through the drive on Windows
@@ -468,6 +568,11 @@ result<std::string> detail::write_result(build_output const& out, fs::path const
     if (!out.interpreters.empty()) {
         text += "\n[program-interpreters]\n";
         for (auto const& [program, toolchain] : out.interpreters) text += toml_string(program) + " = " + toml_string(toolchain) + "\n";
+    }
+    // the machine's, as they were found
+    if (!out.undeclared.empty()) {
+        text += "\n[undeclared-programs]\n";
+        for (auto const& [program, found] : out.undeclared) text += toml_string(program) + " = " + toml_string(slashed(found)) + "\n";
     }
     if (wrong) return fail(*wrong);
     return text;
@@ -533,6 +638,11 @@ result<build_output> read_result(fs::path const& entry)
     if (toml::table const* tt = t["program-interpreters"].as_table()) {
         for (auto const& [key, value] : *tt) {
             if (auto s = value.value<std::string>()) out.interpreters.emplace(std::string{key.str()}, *s);
+        }
+    }
+    if (toml::table const* tt = t["undeclared-programs"].as_table()) {
+        for (auto const& [key, value] : *tt) {
+            if (auto s = value.value<std::string>()) out.undeclared.emplace(std::string{key.str()}, path_from_utf8(*s));
         }
     }
     if (wrong) return fail(damaged + *wrong);
@@ -646,6 +756,22 @@ std::string source_pin(locked_location const& l)
 std::string package_key(std::string const& library, bool tool)
 {
     return (tool ? "tool:" : "") + library;
+}
+
+std::vector<std::pair<std::string, std::string>> undeclared_program_problems(std::span<built_package const> built)
+{
+    std::vector<std::pair<std::string, std::string>> problems;
+    for (built_package const& bp : built) {
+        std::map<std::string, fs::path> ran;
+        for (built_slice const& s : bp.slices) ran.insert(s.output.undeclared.begin(), s.output.undeclared.end());
+        if (ran.empty()) continue;
+        std::string list;
+        for (auto const& [name, found] : ran) list += (list.empty() ? "" : ", ") + name + " ('" + slashed(found) + "')";
+        problems.emplace_back(bp.recipe_sha256, "the build of " + bp.library + (bp.tool ? " (a tool)" : "") + " ran programs of this machine that its recipe "
+            + "does not declare in [toolchains]: " + list + "; declare each with the tool recipe that builds it ('default-recipe', "
+            + "recipe-toml.md 13), so that the build takes a known version and not the machine's");
+    }
+    return problems;
 }
 
 std::vector<std::string> hidden_export_problems(resolution const& r, std::size_t configuration, std::span<built_package const> built)
@@ -2362,8 +2488,10 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
     // never unisolated unless asked (docs/PLAN.md decision 103)
     if (settings_.isolation == build_isolation::unavailable) {
         std::string const& why = settings_.sandbox.why_not;
-        return fail("builds cannot be isolated on this host" + (why.empty() ? std::string{} : " (" + why + ")")
-            + "; to build without the sandbox, give --no-sandbox, set OTOK_SANDBOX=0 or 'sandbox = false' in config.toml");
+        std::string const& hint = settings_.sandbox.hint;
+        return fail("builds cannot be isolated on this host" + (why.empty() ? std::string{} : ": " + why)
+            + (hint.empty() ? std::string{"\nto"} : "\n" + hint + "\nor")
+            + " build without the sandbox, unisolated: --no-sandbox, OTOK_SANDBOX=0 or 'sandbox = false' in config.toml");
     }
     // what the container must read outside the cache (docs/PLAN.md decision 109): the programs found installed are known
     // only now; the profile's paths were checked before the builds, so a refusal here is theirs
@@ -2632,16 +2760,18 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             slice.toolchain.cflags.push_back(map);
             slice.toolchain.cxxflags.push_back(map);
         }
-        // the standards after otok's flags and before the project's (otok-toml.md 5.1)
+        // the standards after otok's flags and before the project's (otok-toml.md 5.1), in their GNU dialects, which GCC and
+        // Clang take without a flag: `asm` and the other extensions stay keywords, as the code of libffi and OpenSSL needs
+        // (docs/PLAN.md decision 161); a target of its own names gives them (MSVC's /std:)
         slice.c_standard = standards.c;
         slice.cxx_standard = standards.cxx;
         for (language const l : languages) {
             if (!standards[l]) continue;
             std::string const flag = profile->standard_flag ? profile->standard_flag(l, *standards[l])
-                                                            : (l == language::c ? "-std=c" : "-std=c++") + std::to_string(*standards[l]);
+                                                            : (l == language::c ? "-std=gnu" : "-std=gnu++") + std::to_string(*standards[l]);
             if (!flag.empty()) (l == language::c ? slice.toolchain.cflags : slice.toolchain.cxxflags).push_back(flag);
             (l == language::c ? slice.meson_c_std : slice.meson_cpp_std) = profile->meson_standard
-                ? profile->meson_standard(l, *standards[l]) : (l == language::c ? "c" : "c++") + std::to_string(*standards[l]);
+                ? profile->meson_standard(l, *standards[l]) : (l == language::c ? "gnu" : "gnu++") + std::to_string(*standards[l]);
         }
         // the defines of the dependencies after otok's flags and before the project's (build-lua-api.md 3.1)
         for (std::string const& d : headers ? std::vector<std::string>{} : inherited) {
@@ -2742,6 +2872,70 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             slice.toolchains.insert_or_assign(name, program);
             append_to_path(slice.toolchain.env, program.parent_path());
         }
+        std::map<std::string, fs::path> system_programs;  // those of the machine run through a recording script
+#ifndef _WIN32
+        // the programs that the build's own tools run by name, from PATH (GCC's lto-wrapper runs MAKE, else make; configure
+        // runs perl and m4; meson runs ninja): first in PATH, a script for each toolchain of the slice, its program (by the
+        // interpreter of a script, the make with the jobserver as it takes it: decision 159), and one for each program of
+        // the machine that recipes take from tool recipes and the slice does not declare, which records the call and runs
+        // it (docs/PLAN.md decision 160)
+        {
+            std::map<std::string, detail::launcher_spec> launchers;
+            auto const declare = [&](std::string const& name, fs::path const& program) {
+                detail::launcher_spec l{program};
+                if (auto const it = interpreted.find(program.lexically_normal()); it != interpreted.end()) l.interpreter = it->second;
+                launchers.insert_or_assign(name, std::move(l));
+            };
+            for (auto const& [name, program] : slice.toolchains) {
+                declare(name, program);
+                // the programs installed beside it under the names of the list (ctest beside cmake, python3 beside python)
+                for (std::string const& other : detail::companion_programs(name)) {
+                    std::error_code exists;
+                    if (fs::is_regular_file(program.parent_path() / other, exists)) declare(other, program.parent_path() / other);
+                }
+                // and the other names of the program itself, where nothing beside it has them (icu4c's configure looks
+                // for gmake first)
+                for (std::string const& other : detail::program_aliases(name)) {
+                    if (!launchers.contains(other)) declare(other, program);
+                }
+            }
+            // those the recipe does not use: none, whatever the machine has (docs/PLAN.md decision 162)
+            for (std::string const& name : rec.unused_programs) {
+                detail::launcher_spec l;
+                l.unused = name;
+                launchers.insert_or_assign(name, std::move(l));
+            }
+            for (std::string const& name : detail::recipe_programs()) {
+                if (launchers.contains(name)) continue;
+                auto const found = find_program(name, slice.toolchain.env, "/");
+                if (!found) continue;  // not on this machine: the build finds none, as before
+                detail::launcher_spec l{*found};
+                l.recorded_as = name;
+                l.record = base / "bin" / undeclared_record;
+                launchers.emplace(name, std::move(l));
+            }
+            for (char const* name : {"make", "gmake"}) {
+                if (auto const it = launchers.find(name); it != launchers.end() && it->second.unused.empty()) {
+                    it->second.protocol = jobserver_client(path_to_utf8(it->second.program), slice.toolchain.env);
+                }
+            }
+            if (!launchers.empty()) {
+                fs::path const dir = base / "bin";
+                fs::create_directories(dir, ec);
+                fs::remove(dir / undeclared_record, ec);
+                for (auto const& [name, l] : launchers) {
+                    fs::path const script = dir / path_from_utf8(name);
+                    write_if_changed(script, detail::program_launcher(l));
+                    fs::permissions(script, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read
+                        | fs::perms::others_exec, ec);
+                    if (ec) return failed("cannot make '" + path_to_utf8(script) + "' executable: " + ec.message());
+                    if (!l.recorded_as.empty()) system_programs.emplace(name, l.program);
+                }
+                prepend_to_path(slice.toolchain.env, dir);
+                if (launchers.contains("make")) set_variable(slice.toolchain.env, "MAKE", path_to_utf8(dir / "make"));
+            }
+        }
+#endif
         // nothing of the compilers in the headers slice (build-lua-api.md 3.5)
         if (!headers) {
             slice.target_fields = profile->target_fields;
@@ -3089,6 +3283,14 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         }
 
 
+        // the programs of the machine it ran without declaring them, kept in the entry for the commands to tell (docs/PLAN.md
+        // decision 160)
+        if (!system_programs.empty()) {
+            std::istringstream calls{read_file(base / "bin" / undeclared_record).value_or("")};
+            for (std::string name; std::getline(calls, name);) {
+                if (auto const it = system_programs.find(name); it != system_programs.end()) built->undeclared.emplace(name, it->second);
+            }
+        }
         // before the prefix moves: an entry whose result.toml would be damaged is never made (cache.md 6.2)
         auto const result_text = detail::write_result(*built, slice.prefix, slice.virtual_paths);
         if (!result_text) return failed(result_text.error().message);

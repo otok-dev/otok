@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "otok/core/process.hpp"
@@ -33,6 +34,7 @@ struct host_sandbox
     std::filesystem::path program;  // sandbox-exec or bwrap; otok-sandbox.dll with an AppContainer
     std::string why_not;            // without one: why, for the note on unisolated builds; empty where none is known
     std::string container;          // the AppContainer's SID, as text
+    std::string hint;               // without one: what makes one here, when it is known
 };
 
 // sandbox-exec on macOS; on Linux `bwrap` of `env`'s PATH, once it has made the namespaces of a build here (Ubuntu's
@@ -101,6 +103,11 @@ std::optional<double> kernel_worker_seconds();
 result<double> sandbox_exit_cost(host_sandbox const& host, int count);
 
 namespace detail {
+
+// What makes bubblewrap's namespaces where `bwrap` cannot make them: `restricted` the value of
+// /proc/sys/kernel/apparmor_restrict_unprivileged_userns (empty where it is missing), `in_container` whether otok runs in a
+// container (Docker, Podman). Empty when nothing is known.
+std::string bubblewrap_hint(std::string_view restricted, bool in_container);
 
 // The name that tells the objects of one build from another build's in the Windows sandbox (decision 110): 16 hex digits of
 // FNV-1a over the work directory's real path, case-insensitive (the virtual drive's letter is the same in every otok process, the
