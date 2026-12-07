@@ -305,6 +305,7 @@ TEST(android_target, writes_its_parts_of_the_cmake_config)
     EXPECT_EQ(parts.cxx_runtime, "");  // the app's ANDROID_STL
     EXPECT_EQ(parts.checks, "");       // static libraries take the app's runtime
     EXPECT_EQ(parts.runtime, consumer_cmake_parts::runtime_copy::none);  // Gradle packs the shared objects
+    EXPECT_EQ(parts.cmake_minimum, "3.22");  // the CMake of Gradle without a version of its own
 
     p.libraries.front().shared = true;
     p.properties = {{"stl", "shared"}};
@@ -529,7 +530,7 @@ public:
         std::filesystem::path const dir = base_ / ("cmake-" + abi + "-" + std::to_string(consumers_++));
         std::filesystem::create_directories(dir);
         std::ofstream{dir / "consumer.c", std::ios::binary} << source;
-        std::ofstream{dir / "CMakeLists.txt", std::ios::binary} << "cmake_minimum_required(VERSION 3.28)\nproject(consumer C)\n" + lists;
+        std::ofstream{dir / "CMakeLists.txt", std::ios::binary} << "cmake_minimum_required(VERSION 3.22)\nproject(consumer C)\n" + lists;
         std::string const ndk = profile_.target_tables.at("android").at("ndk");
         std::vector<std::string> configure{"cmake", "-S", path_to_utf8(dir), "-B", path_to_utf8(dir / "build"), "-G", "Ninja",
             "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_TOOLCHAIN_FILE=" + ndk + "/build/cmake/android.toolchain.cmake", "-DANDROID_ABI=" + abi,

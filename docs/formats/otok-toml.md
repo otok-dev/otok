@@ -605,7 +605,8 @@ symbols = "bin/x86_64/lz4.pdb"
 shared = true
 ```
 
-`<output>/otok-config.cmake`, for CMake 3.28 or later, is found as on Apple:
+`<output>/otok-config.cmake`, for CMake 3.22 or later on Android and Linux (3.22.1 is the CMake Gradle takes without a
+`version` of its own, and that of Ubuntu 22.04) and 3.28 on Windows, is found as on Apple:
 
 ```cmake
 find_package(Otok CONFIG REQUIRED PATHS "${CMAKE_SOURCE_DIR}/Otok" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
@@ -639,7 +640,7 @@ otok_copy_runtime_dlls(app)
   configuration (Ninja, `CMAKE_BUILD_TYPE`) is refused when CMake configures it, and a build of several (the Visual
   Studio generator) fails when it links that configuration, on a library named
   `otok-has-no-debug-libraries--add-debug-to-configurations-of-windows-in-otok.toml.lib`.
-- The file refuses, when CMake configures, with the cure in the message: CMake older than 3.28; another system, and on
+- The file refuses, when CMake configures, with the cure in the message: CMake older than it takes; another system, and on
   Windows a compiler without MSVC's ABI; an architecture the output has no libraries for, named as `architectures`
   names it; on Windows `cl` older than the toolset of `crt` (`cl` 19.<n> is the toolset 14.<n>, `14.44` libraries link
   into a `14.51` program, 4.8), the newest `crt` of the packages; on Android, dynamic libraries of `stl = "shared"` (4.7) in

@@ -401,6 +401,7 @@ consumer_cmake_parts detail::cmake_parts()
     consumer_cmake_parts parts;
     parts.target = "linux";
     parts.platform = "linux";
+    parts.cmake_minimum = "3.22";  // Ubuntu 22.04's too
     parts.detect =
         "if(NOT CMAKE_SYSTEM_NAME STREQUAL \"Linux\")\n"
         "  message(FATAL_ERROR \"otok: ${_otok_dir} holds libraries for Linux, not for '${CMAKE_SYSTEM_NAME}'\")\n"

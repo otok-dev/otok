@@ -547,7 +547,7 @@ public:
         std::filesystem::path const dir = base_ / name;
         std::filesystem::create_directories(dir);
         std::ofstream{dir / "main.c", std::ios::binary} << main_c;
-        std::ofstream{dir / "CMakeLists.txt", std::ios::binary} << "cmake_minimum_required(VERSION 3.28)\nproject(consumer C)\n" + lists;
+        std::ofstream{dir / "CMakeLists.txt", std::ios::binary} << "cmake_minimum_required(VERSION 3.22)\nproject(consumer C)\n" + lists;
         env_vars const env = consumer_env();
         std::filesystem::path const log = dir / "build.log";
         bool const multi = generator.starts_with("Visual Studio");
@@ -960,6 +960,9 @@ TEST(host_target, gives_consumers_static_libraries)
     EXPECT_TRUE(std::filesystem::exists(p.output("tiny-a/otok-package.toml")));
     std::filesystem::path const config = p.output("otok-config.cmake");
     std::string const text = read_file(config).value_or("");
+    // the oldest CMake it takes: 3.22 on Linux (Ubuntu 22.04's), 3.28 on Windows (otok-toml.md 4.11)
+    EXPECT_NE(text.find(std::string{"if(CMAKE_VERSION VERSION_LESS "} + (std::string_view{host} == "windows" ? "3.28" : "3.22") + ")\n"),
+        std::string::npos) << text;
     EXPECT_NE(text.find("add_library(otok::tiny-a_tiny_a STATIC IMPORTED)\n"), std::string::npos) << text;
     EXPECT_NE(text.find("set_property(TARGET otok::tiny-b_tiny_b PROPERTY INTERFACE_LINK_LIBRARIES \"otok::tiny-a_tiny_a\")\n"), std::string::npos) << text;
     std::vector<std::string> generators{"Ninja"};

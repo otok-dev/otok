@@ -98,6 +98,9 @@ struct consumer_cmake_parts
 {
     std::string target;                     // "windows": the table of otok.toml messages name
     std::string platform;                   // "windows": the key of `architectures`
+    // The oldest CMake the file and what it writes work with: 3.22 on Android (Gradle's CMake by default) and Linux,
+    // 3.28 on Windows (`cmake -E copy -t` of otok_copy_runtime_dlls is 3.26).
+    std::string cmake_minimum = "3.28";
     // CMake code that refuses another system and sets `_otok_arch` to the architecture the consumer builds for, as
     // `architectures` names it (empty when it is none of them).
     std::string detect;

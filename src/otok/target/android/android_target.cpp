@@ -489,6 +489,7 @@ consumer_cmake_parts detail::cmake_parts(consumer_package const& package)
     consumer_cmake_parts parts;
     parts.target = "android";
     parts.platform = "android";
+    parts.cmake_minimum = "3.22";  // the CMake Gradle takes without a version of its own
     parts.detect =
         "if(NOT CMAKE_SYSTEM_NAME STREQUAL \"Android\")\n"
         "  message(FATAL_ERROR \"otok: ${_otok_dir} holds libraries for Android, not for '${CMAKE_SYSTEM_NAME}'\")\n"
