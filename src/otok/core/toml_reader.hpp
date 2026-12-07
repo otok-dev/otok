@@ -108,8 +108,13 @@ private:
 class toml_document
 {
 public:
+    // Whether a UTF-8 byte order mark may open the file (`docs/formats/README.md` 1.1): files people write on their
+    // machine (`otok.toml` and its fragments, `otok.dev.toml`, `config.toml`) may carry one, the others may not.
+    enum class byte_order_mark { refuse, allow };
+
     // `file` is the name used in messages. Reports a syntax error and returns nothing on failure.
-    static std::optional<toml_document> parse(std::string_view content, std::string file, diagnostics& diags);
+    static std::optional<toml_document> parse(std::string_view content, std::string file, diagnostics& diags,
+        byte_order_mark bom = byte_order_mark::refuse);
 
     toml_table root();
     // The parsed values, for code that works on them as data (index projections).

@@ -138,3 +138,18 @@ TEST(toml_reader, rejects_byte_order_mark)
     ASSERT_EQ(d.error_count(), 1u);
     EXPECT_NE(d.items()[0].message.find("byte order mark"), std::string::npos);
 }
+
+TEST(toml_reader, takes_a_byte_order_mark_when_allowed)
+{
+    auto const allow = toml_document::byte_order_mark::allow;
+    diagnostics d;
+    EXPECT_TRUE(toml_document::parse("\xEF\xBB\xBF[otok]\n", "otok.toml", d, allow).has_value());
+    EXPECT_TRUE(d.items().empty());
+
+    // the columns of the first line are those of its characters
+    diagnostics first;
+    EXPECT_FALSE(toml_document::parse("\xEF\xBB\xBF" "a = = 1\n", "otok.toml", first, allow).has_value());
+    ASSERT_EQ(first.error_count(), 1u);
+    EXPECT_EQ(first.items()[0].where.line, 1u);
+    EXPECT_EQ(first.items()[0].where.column, 5u);
+}

@@ -72,6 +72,15 @@ TEST(config, unknown_keys_only_warn)
     EXPECT_FALSE(d.has_errors());
 }
 
+TEST(config, takes_a_byte_order_mark)
+{
+    diagnostics d;
+    auto c = parse_config("\xEF\xBB\xBFjobs = 4\n", "config.toml", d);
+    ASSERT_TRUE(c.has_value());
+    EXPECT_TRUE(d.items().empty());
+    EXPECT_EQ(c->jobs, 4);
+}
+
 TEST(config, wrong_values_are_errors)
 {
     diagnostics d;

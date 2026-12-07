@@ -34,6 +34,10 @@ version numbers; from then on every change bumps them (1.4).
 ### 1.1 Encoding and syntax
 
 - Files are UTF-8 without a byte order mark. Manifest-like files are [TOML 1.0.0](https://toml.io/en/v1.0.0).
+  The files people write on their own machine, `otok.toml` with the fragments of its `include`, `otok.dev.toml` and
+  `config.toml`, may start with a UTF-8 byte order mark, which is ignored (some Windows editors and PowerShell 5.1
+  write one). Every other file refuses it: recipes and the files of an index are published and read on every system,
+  and the files otok writes never carry one.
 - Keys are lowercase kebab-case (`deny-licenses`, `default-recipe`). Names chosen by users or
   publishers (library names, option names, profile names) follow 1.2.
 

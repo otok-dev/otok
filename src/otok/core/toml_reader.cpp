@@ -241,9 +241,13 @@ void toml_table::finish(severity unknown_keys)
     }
 }
 
-std::optional<toml_document> toml_document::parse(std::string_view content, std::string file, diagnostics& diags)
+std::optional<toml_document> toml_document::parse(std::string_view content, std::string file, diagnostics& diags,
+    byte_order_mark bom)
 {
-    if (content.starts_with("\xEF\xBB\xBF")) {
+    constexpr std::string_view mark = "\xEF\xBB\xBF";
+    if (content.starts_with(mark)) {
+        // Dropped before toml++ sees it, so that the columns of the first line stay those of its characters.
+        if (bom == byte_order_mark::allow) return parse(content.substr(mark.size()), std::move(file), diags);
         diags.error({file, 1, 1}, "the file starts with a UTF-8 byte order mark; save it as UTF-8 without BOM");
         return std::nullopt;
     }

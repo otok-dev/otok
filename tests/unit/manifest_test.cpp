@@ -550,6 +550,16 @@ TEST(manifest, reads_includes)
         .reports("must be a file inside the project"));
 }
 
+TEST(manifest, takes_a_byte_order_mark)
+{
+    // README.md 1.1: files people write on their machine may start with one, the fragments of `include` too
+    std::string const bom = "\xEF\xBB\xBF";
+    auto p = parse(bom + "[otok]\nformat = 1\ninclude = [\"gen.toml\"]\n[apple]\nplatforms = [\"ios\"]\n"
+        "deployment = { ios = \"15.0\" }\n", {{"gen.toml", bom + "[deps.b]\nrecipe = { path = \"r\" }\n"}});
+    ASSERT_TRUE(p.m.has_value()) << messages(p.diags);
+    EXPECT_EQ(p.m->deps.size(), 1u);
+}
+
 TEST(manifest, checks_the_license_policy)
 {
     EXPECT_TRUE(parse_with_header("[policy]\ndeny-licenses = [\"GPL-3.0-only\"]\nallow-licenses = [\"MIT\"]\n").reports("not both"));

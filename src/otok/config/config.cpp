@@ -124,7 +124,7 @@ environment process_environment()
 std::optional<config_file> parse_config(std::string_view content, std::string const& file, diagnostics& diags)
 {
     std::size_t const errors_before = diags.error_count();
-    auto doc = toml_document::parse(content, file, diags);
+    auto doc = toml_document::parse(content, file, diags, toml_document::byte_order_mark::allow);
     if (!doc) return std::nullopt;
     auto root = doc->root();
 

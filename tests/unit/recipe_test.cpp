@@ -133,6 +133,14 @@ TEST(recipe, minimal_recipe_is_valid)
     EXPECT_EQ(p.r->products[0].headers, "lz4");
 }
 
+TEST(recipe, refuses_a_byte_order_mark)
+{
+    // README.md 1.1: recipes are published; only the files people write on their machine may start with one
+    auto p = parse("\xEF\xBB\xBF" + head_text + source_text + platforms_text + product_text);
+    EXPECT_FALSE(p.r.has_value());
+    EXPECT_TRUE(p.reports("recipe.toml:1:1: error: the file starts with a UTF-8 byte order mark")) << messages(p.diags);
+}
+
 TEST(recipe, checks_referenced_files)
 {
     diagnostics d;

@@ -2930,13 +2930,12 @@ int info(parsed_command const& cmd, command_context& ctx)
         std::vector<std::vector<std::string>> lines;
         for (option_schema const& o : v.options) {
             static constexpr char const* types[] = {"bool", "int", "string", "enum", "list", "file"};
-            std::string type = types[static_cast<int>(o.type)];
-            if (!o.values.empty()) {
-                std::string values;
-                for (std::string const& value : o.values) values += (values.empty() ? "" : "|") + value;
-                type += " (" + values + ")";
-            }
-            lines.push_back({"  " + o.name, type, o.type == option_type::file ? "no file by default" : "default " + format_option_value(o.default_value)});
+            // the values last: a long list in a column of its own would pad every line before the defaults
+            std::string values;
+            for (std::string const& value : o.values) values += (values.empty() ? "" : "|") + value;
+            lines.push_back({"  " + o.name, types[static_cast<int>(o.type)],
+                o.type == option_type::file ? "no file by default" : "default " + format_option_value(o.default_value),
+                values.empty() ? std::string{} : "of " + values});
         }
         std::ostringstream text;
         if (!lines.empty()) print_columns(lines, text);

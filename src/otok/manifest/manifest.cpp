@@ -762,7 +762,7 @@ void manifest_reader::includes(manifest& m, std::string const& file, std::vector
             diags_.error({file}, "cannot read the included fragment " + in_quotes(path));
             continue;
         }
-        auto doc = toml_document::parse(*content, path, diags_);
+        auto doc = toml_document::parse(*content, path, diags_, toml_document::byte_order_mark::allow);
         if (!doc) continue;
         auto root = doc->root();
         if (root.contains("otok")) {
@@ -1216,7 +1216,7 @@ std::optional<manifest> parse_manifest(std::string_view content, std::string con
     std::span<target_info const* const> targets, fragment_reader const& read_fragment, diagnostics& diags)
 {
     std::size_t const errors_before = diags.error_count();
-    auto doc = toml_document::parse(content, file, diags);
+    auto doc = toml_document::parse(content, file, diags, toml_document::byte_order_mark::allow);
     if (!doc) return std::nullopt;
     auto root = doc->root();
     manifest m = manifest_reader{targets, diags}.read(root, file, read_fragment);

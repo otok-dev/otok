@@ -1536,6 +1536,7 @@ TEST_F(commands, info_shows_the_variants)
     upstream.write("recipes/c/apple/recipe.toml", variant(recipe_of("c", "1.0", privacy + options_of_b + "[deps.b]\nversion = \">= 1\"\ndefault-recipe = \"p/b\"\n"), "apple"));
     upstream.write("recipes/c/apple/PrivacyInfo.xcprivacy", privacy_manifest);
     std::string native = variant(recipe_of("c", "1.0", "[options.level]\ntype = \"int\"\ndefault = 1\ndoc = \"d\"\n"
+        "[options.parts]\ntype = \"list\"\nvalues = [\"alpha\", \"beta\", \"gamma\", \"delta\", \"epsilon\"]\ndefault = []\ndoc = \"d\"\n"
         "[tool]\nprograms = [\"cgen\", \"cdump\"]\n"), "native");
     std::string const apple_platforms = "supported = [\"ios\", \"iossim\", \"macosx\"]\nbuild-on = [\"macos/xcode\"]\n";
     native.replace(native.find(apple_platforms), apple_platforms.size(), "supported = [\"native\"]\nbuild-on = [\"*/cc\"]\n");
@@ -1560,7 +1561,8 @@ TEST_F(commands, info_shows_the_variants)
         "  native  (r1)  native               */cc         c/native\n"
         "programs of 1.0 (native):\n  cgen, cdump\n"
         "options of 1.0 (apple):\n  level   int   default 1\n  shared  bool  default false\n"
-        "options of 1.0 (native):\n  level  int  default 1\n"
+        // the values of an option last, padding no other line
+        "options of 1.0 (native):\n  level  int   default 1\n  parts  list  default []  of alpha|beta|gamma|delta|epsilon\n"
         "dependencies of 1.0 (apple):\n  b  >= 1  p/b\n"
         "recipe source: " + commit);
     EXPECT_TRUE(commit.starts_with(file_url(recipes) + " ")) << commit;

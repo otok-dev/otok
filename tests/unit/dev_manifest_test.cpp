@@ -66,6 +66,12 @@ TEST(dev_manifest, takes_format_1_and_metadata)
     EXPECT_TRUE(empty->deps.empty());
 }
 
+TEST(dev_manifest, takes_a_byte_order_mark)
+{
+    diagnostics d;
+    EXPECT_TRUE(parse_dev_manifest("\xEF\xBB\xBF[deps.a]\nsource = \"../a\"\n", "otok.dev.toml", d).has_value()) << messages(d);
+}
+
 TEST(dev_manifest, refuses_another_format)
 {
     EXPECT_EQ(refusal("format = 2\n"), "otok.dev.toml:1:10: error: 'format' at the top level is 2; this otok reads format 1\n");
