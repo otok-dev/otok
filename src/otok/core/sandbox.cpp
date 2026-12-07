@@ -193,12 +193,70 @@ unsigned long long duplicate_into(HANDLE child, HANDLE handle)
     return reinterpret_cast<ULONG_PTR>(copy);
 }
 
+// What a container may do with a window station: what Windows grants ALL APPLICATION PACKAGES on the interactive one
+// (READ_CONTROL and WINSTA_ENUMDESKTOPS, READATTRIBUTES, ACCESSCLIPBOARD, ACCESSGLOBALATOMS, EXITWINDOWS, ENUMERATE).
+constexpr DWORD container_station_access = 0x20327;
+
+// The name of a window station or desktop.
+std::wstring user_object_name(HANDLE object)
+{
+    DWORD size = 0;
+    ::GetUserObjectInformationW(object, UOI_NAME, nullptr, 0, &size);
+    std::wstring name(size / sizeof(wchar_t) + 1, L'\0');
+    if (!::GetUserObjectInformationW(object, UOI_NAME, name.data(), static_cast<DWORD>(name.size() * sizeof(wchar_t)), &size)) return {};
+    name.resize(std::wcslen(name.c_str()));
+    return name;
+}
+
+// Lets `container` use the window station of this process, whose user owns it (a logon session's `Service-0x0-<LUID>$`):
+// an entry in its DACL unless there is one. Never removed: other otok processes of the logon session may use it, and the
+// station ends with the session. Its name.
+result<std::wstring> open_station_to(HWINSTA current, PSID container)
+{
+    std::wstring const name = user_object_name(current);
+    if (name.empty()) return fail("cannot read the name of the window station: " + windows_error(::GetLastError()));
+    HWINSTA const station = ::OpenWindowStationW(name.c_str(), FALSE, READ_CONTROL | WRITE_DAC);
+    if (!station) return fail("cannot change window station '" + path_to_utf8(fs::path{name}) + "': " + windows_error(::GetLastError()));
+    struct station_guard
+    {
+        HWINSTA station;
+        ~station_guard() { ::CloseWindowStation(station); }
+    } guard{station};
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    DWORD r = ::GetSecurityInfo(station, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd);
+    if (r != ERROR_SUCCESS) return fail("cannot read the DACL of window station '" + path_to_utf8(fs::path{name}) + "': " + windows_error(r));
+    struct sd_guard
+    {
+        PSECURITY_DESCRIPTOR sd;
+        ~sd_guard() { ::LocalFree(sd); }
+    } sd_holder{sd};
+    if (grants(dacl, container, container_station_access)) return name;
+    EXPLICIT_ACCESSW entry{};
+    entry.grfAccessPermissions = container_station_access;
+    entry.grfAccessMode = GRANT_ACCESS;
+    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    entry.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    entry.Trustee.ptstrName = static_cast<LPWSTR>(container);
+    PACL updated = nullptr;
+    r = ::SetEntriesInAclW(1, &entry, dacl, &updated);
+    if (r == ERROR_SUCCESS) {
+        r = ::SetSecurityInfo(station, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr);
+        ::LocalFree(updated);
+    }
+    if (r != ERROR_SUCCESS) return fail("cannot change window station '" + path_to_utf8(fs::path{name}) + "': " + windows_error(r));
+    return name;
+}
+
 // The desktop for the processes of an AppContainer, as `<window station>\<desktop>` for STARTUPINFO, or empty for the
 // one they inherit (open item 36). A window station that is not interactive (session 0: services, PowerShell Direct,
-// SSH) grants nothing to containers, and a process of one ends in user32's initialization (0xC0000142) before it runs;
-// there otok makes a window station and a desktop of its own, open to the user and the container, once per process.
-// Their handles stay open while otok runs. Making the desktop sets the process's window station for a moment; a process
-// another thread starts meanwhile gets otok's, which its user may use too.
+// SSH) grants nothing to containers, and a process of one ends in user32's initialization (0xC0000142) before it runs.
+// There, once per process (decision 166), otok lets the container use the window station of its logon session, which
+// its user owns (open_station_to), and makes on it a desktop of its own, open to the user and the container: neither
+// alone is enough. When the station cannot be changed, otok makes a window station of its own with the desktop
+// (decision 108), which only an elevated process may. Their handles stay open while otok runs. Making a station's
+// desktop sets the process's window station for a moment; a process another thread starts meanwhile gets otok's, which
+// its user may use too.
 result<std::wstring> container_desktop(PSID container)
 {
     static std::mutex mutex;
@@ -221,23 +279,36 @@ result<std::wstring> container_desktop(PSID container)
             ~descriptor_guard() { ::LocalFree(descriptor); }
         } guard{descriptor};
         SECURITY_ATTRIBUTES attributes{sizeof attributes, descriptor, FALSE};
-        std::wstring const station_name = L"otok-sandbox-" + std::to_wstring(::GetCurrentProcessId());
-        std::wstring const desktop_name = L"otok-sandbox";
-        HWINSTA const station = ::CreateWindowStationW(station_name.c_str(), 0, WINSTA_ALL_ACCESS, &attributes);
-        if (!station) return fail("cannot make a window station for the sandbox: " + windows_error(::GetLastError()));
+        std::wstring const own_name = L"otok-sandbox-" + std::to_wstring(::GetCurrentProcessId());
+
+        // the logon session's window station
+        std::string session_error;
+        if (auto station = open_station_to(current, container)) {
+            if (::CreateDesktopW(own_name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, &attributes)) return *station + L"\\" + own_name;
+            session_error = "cannot make a desktop on window station '" + path_to_utf8(fs::path{*station}) + "': " + windows_error(::GetLastError());
+        } else {
+            session_error = station.error().message;
+        }
+
+        // a window station of otok's own
+        auto const own_failed = [&](std::string const& what, DWORD error) {
+            return fail("cannot give the sandbox a desktop: " + session_error + "; " + what + ": " + windows_error(error));
+        };
+        HWINSTA const station = ::CreateWindowStationW(own_name.c_str(), 0, WINSTA_ALL_ACCESS, &attributes);
+        if (!station) return own_failed("nor make a window station of its own", ::GetLastError());
         if (!::SetProcessWindowStation(station)) {
             DWORD const error = ::GetLastError();
             ::CloseWindowStation(station);
-            return fail("cannot make a desktop for the sandbox: " + windows_error(error));
+            return own_failed("nor use a window station of its own", error);
         }
-        HDESK const desktop = ::CreateDesktopW(desktop_name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, &attributes);
+        HDESK const desktop = ::CreateDesktopW(L"otok-sandbox", nullptr, nullptr, 0, GENERIC_ALL, &attributes);
         DWORD const error = ::GetLastError();
         ::SetProcessWindowStation(current);
         if (!desktop) {
             ::CloseWindowStation(station);
-            return fail("cannot make a desktop for the sandbox: " + windows_error(error));
+            return own_failed("nor make a desktop on a window station of its own", error);
         }
-        return station_name + L"\\" + desktop_name;
+        return own_name + L"\\otok-sandbox";
     }();
     return *made;
 }
