@@ -298,8 +298,8 @@ format = 1
 zlib = "3f5c…"   # 64 hex digits
 ```
 
-A library inside dynamic libraries alone (5), copied with its headers only, has ` headers` after its key: when that changes,
-it is copied again.
+A library that does not exist for the consumer (5: inside dynamic libraries alone, or of `[deps]` with `link = false`),
+copied without its libraries, has ` headers` after its key: when that changes, it is copied again.
 A library of a tree (4.13) has ` tree <group>` after its key: when that changes, or a library of the group comes or goes, the
 group is laid out again.
 
@@ -848,7 +848,7 @@ A consumer calling one of them itself names it in `[deps]`; without that its cal
 resolved to a second copy.
 
 A static library whose code reaches the consumer only inside dynamic libraries does not exist for the consumer: not in
-`[deps]`, and held with its code by no product of a library that does (one in `[deps]`, a dynamic one, or one such a
+`[deps]` (or there with `link = false`, below), and held with its code by no product of a library that does (one in `[deps]`, a dynamic one, or one such a
 product holds). Its directory in the output keeps its headers, which the products of the dynamic libraries holding it
 point to, and its licenses (4.2), its code being in the product; it has no libraries (4.1, 4.7, 4.8: no `lib/`, `bin/`
 or `debug/`; on Apple no XCFramework of its archive, only `<library>_<output name>_headers.xcframework`, 4.10), no
@@ -860,9 +860,31 @@ library was built with, and the copy inside that library is then counted below u
 Whether a library exists for the consumer depends on the project, not on the package: its package entry (`cache-key.md`
 4) is the same, and otok leaves out of the output what the consumer must not see (the state file records it, 4.2).
 
+A project may name a library in `[deps]` for its version, options, flags or data files only, while its code is the
+business of dynamic libraries of the graph: an Android app whose dynamic library holds ICU, taking ICU's data file built
+with the app's filter (a `file` option, which only the project gives, 6.2). `link = false` in its `[deps]` table (6) says
+the consumer does not link it: the entry chooses the recipe, version, options, platforms, flags, linkage and `deliver`
+as any other and is in `otok.lock`, but does not make the library exist for the consumer. The library exists only when
+it would without the entry (dynamic, of headers only, or held by the products of a library that exists); otherwise its
+directory is that of a library that does not exist, above, with its data files in `data/` besides (`build-lua-api.md`
+8; `Otok_<library>_DATA_DIR` of 4.11), and with `bundle-data` on Apple their target is held by the products of the
+dynamic libraries holding it (4). A library nothing else depends on may be named so for its data files alone.
+`link = false` changes nothing for a dynamic library, which the consumer loads, nor for one of headers only, and it
+is not counted as a copy (below). Switching it changes the output, not what is built: the library's directory is
+written again (4.2).
+
+```toml
+[deps.icu4c]
+recipe = "apotocki/icu4c"
+version = "~> 79.1"
+options = { data = "file", data-filter = "icu-filter.json" }
+link = false    # inside the app library's shared object; Otok/icu4c/data/icudt79l.dat for the app's assets
+```
+
 Each
 place the code of a static library reaches the consumer is a copy: every dynamic library holding one, and the products
-of the project's `[deps]` that hold the static library otherwise (its own products when it is in `[deps]` itself). With
+of the project's `[deps]` that hold the static library otherwise (its own products when it is in `[deps]` itself), an
+entry with `link = false` not among them. With
 two copies or more, one of them inside a dynamic library, the consumer has the code and the global state of the library
 twice, and an object of one copy handed to the other breaks (the `SSL_CTX` curl's callback gives the app, of the
 OpenSSL inside curl, used by the app's own OpenSSL); hiding the symbols does not help. `otok install` reports every
@@ -871,7 +893,7 @@ warning when it is static by a choice (`[deps]`, its profile's, or a dependent's
 Pixman and FreeType). The error names the ways out: `[deps.<library>] linkage = "static"`, taking the copies (and then
 the warning), or `linkage = "static"` for the dynamic libraries holding it, in `[deps.<holder>]` or in a profile's
 `deps.<holder>` (8), which takes libraries of the graph not in `[deps]` for `linkage`; and, when the library is in
-`[deps]` only for its version or flags, leaving it out of `[deps]`.
+`[deps]` only for its version, options, flags or data, `link = false` there (or leaving it out of `[deps]`).
 
 A library whose recipe says `independent-copies = true` (`recipe-toml.md` 3) is not reported, neither as an error nor
 as a warning: it keeps no global state that changes after it is loaded (zlib, libpng, libjpeg, PCRE2: tables that are
@@ -984,6 +1006,7 @@ chosen with `recipe`. Transitive dependencies of the same library resolve to thi
 | `source` | table `{ path = … }` | — | Local source override (6.3). |
 | `cflags`, `cxxflags`, `ldflags` | array of strings | `[]` | Compiler and linker flags for this library on every target (4.3). |
 | `linkage` | `"static"` or `"dynamic"` | the target table's | How this library is built on every target (5). |
+| `link` | boolean | `true` | `false`: the consumer does not link the library itself; the entry chooses its version, options, flags, linkage and data for the graph, and the library exists for the consumer only when it would without the entry (5). Not in `[tool-deps]` or profiles. |
 | `bundle-data` | boolean | `false` | The library's data files (`build-lua-api.md` 8) also as resources of its products, where the target has bundles: on Apple a target of their own (4). Without it the consumer takes them from `data/` of the output. Not in `[tool-deps]`. |
 | `deliver` | boolean or array of program names | `false` | Also build the library's recipe as a tool for this machine, at the version the library got, and copy the programs named (`true`: all of them) into the tools output (7.1). |
 | `cmake` | table: package → table, or `false` | the recipe's | The CMake packages of the library (4.12), replacing the recipe's `[cmake.<package>]` tables (`recipe-toml.md` 11.4) all together: a table of the same form (`cmake = { ZLIB = { targets = { "ZLIB::ZLIB" = "zlib" } } }`), for a recipe that gives none or other names; `false` for none, when two libraries give one package name. Products named are the recipe's, checked after resolution. Not in `[tool-deps]`. |
@@ -1199,7 +1222,8 @@ or change `[policy]` or `[fetch]`: the set of inputs to fetch stays the same in 
 `otok.lock` serves all of them (`otok-lock.md`). A `deps.<library>` key for a library without a
 `[deps.<library>]` entry may set `linkage` only, for a library of the graph the project does not name (a dynamic
 library holding a static copy, 5); after resolution, a library in none of the target graphs is an error. Any other
-key of such an entry is an error.
+key of such an entry is an error. `link` (6) is not a key of profiles: whether the consumer links a library is the
+same in every profile.
 
 Merging onto the base manifest: tables merge key by key; arrays and scalar values replace;
 `options` merge option by option (a profile's value replaces the base value of that option, including
@@ -1300,7 +1324,7 @@ Reported before resolution, all at once rather than one per run:
   entry of another recipe beside it in `[deps]` (7.1);
 - flags that choose the slice (4.3);
 - `cmake` of `[deps.<library>]` neither `false` nor a table of the form of `recipe-toml.md` 11.4 (its syntax rules), or in
-  `[tool-deps]` (6);
+  `[tool-deps]` (6); `link` not a boolean, or in `[tool-deps]` (6);
 - `configurations` empty, with a value twice, or with more than one value for `[apple]`;
 - `build-on` missing where the target needs it, empty, with a value twice, or naming an environment the target
   does not have or `*` with another compiler than `ndk` (4.9); `tool-build-on` with two environments of one system or

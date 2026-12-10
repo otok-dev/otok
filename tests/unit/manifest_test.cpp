@@ -465,6 +465,20 @@ TEST(manifest, no_cmake_for_tool_dependencies)
             .reports("'cmake' in tool-deps.a is not allowed: a tool dependency does not reach the consumer's build"));
 }
 
+// otok-toml.md 5, 6: `link = false`, a library of [deps] the consumer does not link (docs/PLAN.md decision 167)
+TEST(manifest, a_dependency_not_linked)
+{
+    auto linked = parse_with_header("[deps.a]\nrecipe = { path = \"a\" }\n[deps.b]\nrecipe = { path = \"b\" }\nlink = false\n");
+    ASSERT_TRUE(linked.m.has_value()) << messages(linked.diags);
+    EXPECT_TRUE(linked.m->find_dep("a")->link);
+    EXPECT_FALSE(linked.m->find_dep("b")->link);
+    EXPECT_TRUE(parse_with_header("[deps.a]\nrecipe = { path = \"a\" }\nlink = \"no\"\n").reports("'link' in deps.a"));
+    EXPECT_TRUE(parse_with_header("[tool-deps.a]\nrecipe = { path = \"a\" }\nlink = false\n")
+            .reports("'link' in tool-deps.a is not allowed: a tool dependency does not reach the consumer's build"));
+    // not a key of profiles
+    EXPECT_TRUE(parse_with_header("[deps.a]\nrecipe = { path = \"a\" }\n[profile.p]\ndeps.a = { link = false }\n").reports("unknown key 'link'"));
+}
+
 TEST(manifest, delivered_tools)
 {
     std::string const apple_table = "[apple]\nplatforms = [\"ios\"]\ndeployment = { ios = \"15.0\" }\n";

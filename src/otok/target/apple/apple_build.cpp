@@ -1194,6 +1194,7 @@ public:
         std::map<library_ref, std::vector<std::string>> shims_of;   // library → shims
         std::map<library_ref, std::string> header_shims;            // { package, product of headers only } → its shim
         std::map<std::string, std::string> data_targets;             // library → the target of its data files (bundle-data)
+        std::set<std::string> data_held;                             // the libraries whose data target a product holds
         for (output_package const& p : packages) {
             // a SwiftPM package (otok-toml.md 4.6): its identity is the library's name, the last component of its path
             bool const source = swift_package_settings(*p.rec) != nullptr;
@@ -1269,9 +1270,14 @@ public:
                         if (std::ranges::find(targets, shim) == targets.end()) targets.push_back(shim);
                     }
                 }
-                for (library_ref const& l : o.libraries) {
-                    auto const data = data_targets.find(l.package);
-                    if (data != data_targets.end() && std::ranges::find(targets, data->second) == targets.end()) targets.push_back(data->second);
+                // the data files of the libraries it holds, those inside a dynamic library too (docs/PLAN.md decision 167)
+                for (auto const* held : {&o.libraries, &o.hidden_libraries}) {
+                    for (library_ref const& l : *held) {
+                        auto const data = data_targets.find(l.package);
+                        if (data == data_targets.end()) continue;
+                        if (std::ranges::find(targets, data->second) == targets.end()) targets.push_back(data->second);
+                        data_held.insert(l.package);
+                    }
                 }
                 for (library_ref const& h : o.header_products) {
                     if (auto it = header_shims.find(h); it != header_shims.end() && std::ranges::find(targets, it->second) == targets.end()) {
@@ -1304,6 +1310,13 @@ public:
                     targets.push_back(w);
                 }
                 swift.products.emplace_back(prod.name, std::move(targets));
+            }
+        }
+        // a library of [deps] with `link = false` that no product holds (otok-toml.md 5): its bundle is nobody's
+        for (output_package const& p : packages) {
+            if (p.hidden && data_targets.contains(p.library) && !data_held.contains(p.library)) {
+                warnings.push_back("'bundle-data' of '" + p.library + "': no product holds it, so its data files are in " + slashed(p.dir / "data")
+                    + "/ only");
             }
         }
         swift.targets = std::move(shims);

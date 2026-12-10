@@ -684,6 +684,13 @@ TEST(resolver, libraries_inside_dynamic_ones_alone)
     EXPECT_EQ(hidden(png + "linkage = \"dynamic\"\n[deps.z]\nrecipe = \"p/z\"\nversion = \"1.0\"\n"), std::set<std::string>{"y"});
     // a static tiff beside: its products hold z
     EXPECT_EQ(hidden(png + "linkage = \"dynamic\"\n[deps.tiff]\nrecipe = \"p/tiff\"\nversion = \"1.0\"\nlinkage = \"static\"\n"), std::set<std::string>{"y"});
+    // in [deps] with link = false: as if not there (docs/PLAN.md decision 167)
+    std::string const z = "[deps.z]\nrecipe = \"p/z\"\nversion = \"1.0\"\nlink = false\n";
+    EXPECT_EQ(hidden(png + "linkage = \"dynamic\"\n" + z), (std::set<std::string>{"y", "z"}));
+    EXPECT_EQ(hidden(png + z), std::set<std::string>{});
+    EXPECT_EQ(hidden(z), std::set<std::string>{"z"});
+    // a dynamic library exists anyway
+    EXPECT_EQ(hidden(png + "linkage = \"dynamic\"\nlink = false\n"), (std::set<std::string>{"y", "z"}));
 }
 
 // [deps.<library>] linkage: the dependency's when the project chooses none (docs/PLAN.md decision 68)

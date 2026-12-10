@@ -563,6 +563,11 @@ std::optional<dependency> manifest_reader::dependency_entry(toml_table& deps, st
             t->ignore("cmake");
             ok = false;
         }
+        if (t->contains("link")) {
+            t->error(t->position("link"), t->describe("link") + " is not allowed: a tool dependency does not reach the consumer's build");
+            t->ignore("link");
+            ok = false;
+        }
     } else {
         if (toml::node const* node = t->node("cmake")) {
             if (node->is_boolean() && !*t->boolean("cmake")) {
@@ -586,6 +591,7 @@ std::optional<dependency> manifest_reader::dependency_entry(toml_table& deps, st
             if (!dep.linkage) ok = false;
         }
         dep.bundle_data = t->boolean("bundle-data").value_or(false);
+        dep.link = t->boolean("link").value_or(true);
     }
 
     if (!read_deliver(*t, dep.deliver)) ok = false;

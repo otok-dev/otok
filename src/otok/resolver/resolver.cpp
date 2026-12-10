@@ -1353,6 +1353,9 @@ std::optional<resolution> resolve(manifest const& m, std::span<target_info const
     std::size_t const config_count = out.configurations.size();
     auto const profile_of = [&](std::size_t c) -> profile const* { return c == 0 ? nullptr : &m.profiles[c - 1]; };
     out.several_targets = m.targets.size() > 1;
+    for (dependency const& d : m.deps) {
+        if (!d.link) out.not_linked.insert(d.library);
+    }
 
     graph_spec target;
     for (std::size_t c = 0; c < config_count; ++c) {
@@ -1807,8 +1810,8 @@ bool check_license_policy(resolution const& r, license_policy const& policy, dia
     return ok;
 }
 
-// The rule of the packager's hidden_packages over the resolution: a library exists for the consumer when it is in [deps],
-// dynamic or of headers only, or when the products of an existing static library hold its code.
+// The rule of the packager's hidden_packages over the resolution: a library exists for the consumer when it is in [deps]
+// without `link = false`, dynamic or of headers only, or when the products of an existing static library hold its code.
 std::set<std::string> inside_dynamic_alone(resolution const& r, std::size_t configuration, std::string_view target, target_info const& info)
 {
     std::map<std::string, resolved_package const*> of_target;
@@ -1846,7 +1849,8 @@ std::set<std::string> inside_dynamic_alone(resolution const& r, std::size_t conf
         }
     };
     for (auto const& [library, pkg] : of_target) {
-        bool const direct = std::ranges::any_of(pkg->required_by, [](package_requirement const& q) { return q.requester == "otok.toml"; });
+        bool const direct = std::ranges::any_of(pkg->required_by, [](package_requirement const& q) { return q.requester == "otok.toml"; })
+            && !r.not_linked.contains(library);
         if (!direct && !dynamic(*pkg) && !headers_only(*pkg)) continue;
         exists.insert(library);
         if (!dynamic(*pkg)) hold(hold, *pkg);

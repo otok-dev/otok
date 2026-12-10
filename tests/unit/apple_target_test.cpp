@@ -696,6 +696,31 @@ TEST(apple_target, declares_the_target_of_bundled_data)
         std::string::npos)
         << read_file(dir.path() / "otok-config.cmake").value_or("?");
 
+    // of [deps] with link = false, inside a dynamic library alone (otok-toml.md 5, docs/PLAN.md decision 167): the products of
+    // the dynamic library hold its data target, nothing holds its archive
+    auto const app_line = [&] {
+        std::string const swift = read_file(dir.path() / "Package.swift").value_or("?");
+        std::size_t const at = swift.find(".library(name: \"App\"");
+        return at == std::string::npos ? std::string{} : swift.substr(at, swift.find('\n', at) - at);
+    };
+    std::vector<output_package> inside = packages;
+    inside[0].hidden = true;
+    inside[1].linkage = "dynamic";
+    inside[1].products = {{&app, {{"app", "app"}}, {}, {}, {}, {{"icu-4c", "uc"}}}};
+    warnings.clear();
+    ok = target->finish_output(dir.path(), inside, {}, warnings);
+    ASSERT_TRUE(ok) << ok.error().message;
+    EXPECT_NE(app_line().find("\"icu_4c_otok_data\""), std::string::npos) << app_line();
+    EXPECT_EQ(app_line().find("\"icu-4c_uc\""), std::string::npos) << app_line();
+    EXPECT_EQ(read_file(dir.path() / "Package.swift").value_or("?").find(".library(name: \"ICU\""), std::string::npos);
+    EXPECT_TRUE(warnings.empty()) << warnings.front();
+    // held by no product: its bundle is nobody's
+    inside[1].products[0].hidden_libraries.clear();
+    ok = target->finish_output(dir.path(), inside, {}, warnings);
+    ASSERT_TRUE(ok) << ok.error().message;
+    EXPECT_EQ(warnings, std::vector<std::string>{"'bundle-data' of 'icu-4c': no product holds it, so its data files are in Packages/icu-4c/data/ only"});
+    warnings.clear();
+
     // nothing to bundle
     packages[0].data.clear();
     ok = target->finish_output(dir.path(), packages, {}, warnings);

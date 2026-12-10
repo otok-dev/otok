@@ -2063,7 +2063,7 @@ TEST_F(builder_test, copies_of_static_libraries)
     for (std::string const& part : {copies, std::string{"'b' is static as the target table falls back (its recipe builds no dynamic library for 'native'), "
                                                         "which nobody chose. Choose one: [deps.b] linkage = \"static\" takes the copies; "
                                                         "linkage = \"static\" for 'a' in [deps.<library>] or a profile's deps.<library> puts none inside them; "
-                                                        "or leave 'b' out of [deps] if it is there only for its version or flags"}}) {
+                                                        "or [deps.b] link = false if it is there only for its version, options, flags or data"}}) {
         EXPECT_NE(err.str().find(part), std::string::npos) << part << "\n" << err.str();
     }
 
@@ -2072,6 +2072,64 @@ TEST_F(builder_test, copies_of_static_libraries)
     ASSERT_EQ(run({"install", "--profile", "dynamic"}), 0) << err.str();
     EXPECT_NE(err.str().find("warning: the output 'Otok': " + copies), std::string::npos) << err.str();
 
+    // not linked by the consumer: no copy of its own, so nothing reported (docs/PLAN.md decision 167)
+    project.write("otok.toml", manifest + "link = false\n[profile.dynamic.native]\nlinkage = \"dynamic\"\n");
+    ASSERT_EQ(run({"install", "--profile", "dynamic"}), 0) << err.str();
+    EXPECT_EQ(err.str().find("twice or more"), std::string::npos) << err.str();
+}
+
+// a library of [deps] the consumer does not link (otok-toml.md 5, docs/PLAN.md decision 167): no copy, its data kept
+TEST_F(builder_test, a_dependency_the_consumer_does_not_link)
+{
+    std::string text = read_file(project.path() / "recipes" / "a" / "recipe.toml").value_or("?");
+    text.insert(text.find("revision = 1\n") + 13, "linkage = [\"static\", \"dynamic\"]\n");
+    project.write("recipes/a/recipe.toml", text);
+    write_recipe("b", "2.0",
+        "function build(slice, options, deps)\n"
+        "    otok.write(slice.prefix .. '/share/b.dat', 'data\\n')\n"
+        "    otok.write(slice.prefix .. '/lib/libb.a', '!<arch>\\n')\n"
+        "    otok.write(slice.prefix .. '/include/b.h', 'int b;\\n')\n"
+        "    return { libraries = { b = slice.prefix .. '/lib/libb.a' }, headers = slice.prefix .. '/include',\n"
+        "        data = { ['b.dat'] = slice.prefix .. '/share/b.dat' } }\n"
+        "end\n",
+        options_of_b);
+    std::filesystem::path const b = project.path() / "Otok" / "b";
+    std::string const dynamic_a = "[profile.dynamic]\ndeps.a = { linkage = \"dynamic\" }\n";
+    std::string const copies = "the consumer gets the code of the static library 'b' twice or more";
+    auto const state_of_b = [&] {
+        auto state = read_file(project.path() / "Otok" / ".otok-output.toml").value_or("");
+        std::size_t const at = state.find("b = ");
+        return at == std::string::npos ? std::string{} : state.substr(at, state.find('\n', at) - at);
+    };
+
+    // b of [deps] beside a dynamic a holding it: a copy through its own products, as before
+    project.write("otok.toml", manifest + dynamic_a);
+    ASSERT_EQ(run({"install", "--profile", "dynamic"}), 0) << err.str();
+    EXPECT_NE(err.str().find(copies), std::string::npos) << err.str();
+    EXPECT_TRUE(std::filesystem::exists(b / "lib"));
+
+    // link = false: no warning; b does not exist for the consumer, its headers, data and licenses stay
+    project.write("otok.toml", manifest + "link = false\n" + dynamic_a);
+    ASSERT_EQ(run({"install", "--profile", "dynamic"}), 0) << err.str();
+    EXPECT_EQ(err.str().find(copies), std::string::npos) << err.str();
+    EXPECT_FALSE(std::filesystem::exists(b / "lib"));
+    EXPECT_EQ(read_file(b / "include" / "b.h").value_or("?"), "int b;\n");
+    EXPECT_EQ(read_file(b / "data" / "b.dat").value_or("?"), "data\n");
+    EXPECT_TRUE(std::filesystem::exists(b / "licenses" / "LICENSE"));
+    EXPECT_TRUE(state_of_b().ends_with(" headers\"")) << state_of_b();
+    // the slices are the same: the key changes the output alone
+    EXPECT_NE(out.str().find("(2 from the cache)"), std::string::npos) << out.str();
+
+    // a static a holds b's code in its products: b exists
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_TRUE(std::filesystem::exists(b / "lib"));
+    EXPECT_FALSE(state_of_b().ends_with(" headers\"")) << state_of_b();
+
+    // b named for its data alone, nothing depending on it: it does not exist either
+    project.write("otok.toml", "[otok]\nformat = 1\n[native]\nplatforms = [\"native\"]\n[deps.b]\nrecipe = { path = \"recipes/b\" }\nlink = false\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_FALSE(std::filesystem::exists(b / "lib"));
+    EXPECT_EQ(read_file(b / "data" / "b.dat").value_or("?"), "data\n");
 }
 
 TEST(static_copies, counts_the_dynamic_libraries_and_the_products_of_deps)
@@ -2125,6 +2183,18 @@ TEST(static_copies, counts_the_dynamic_libraries_and_the_products_of_deps)
     b.independent_copies = true;
     r = check_static_copies(packages);
     EXPECT_TRUE(r.errors.empty() && r.warnings.empty());
+    b.independent_copies = false;
+
+    // in [deps] with link = false (docs/PLAN.md decision 167): its products are no copy
+    b.direct = false;
+    b.unlinked = true;
+    r = check_static_copies(packages);
+    EXPECT_TRUE(r.errors.empty() && r.warnings.empty());
+    // the copies inside two dynamic libraries still are
+    packages.push_back(&c);
+    r = check_static_copies(packages);
+    EXPECT_EQ(r.warnings, std::vector<std::string>{"the consumer gets the code of the static library 'b' twice or more, each copy with its own global state: "
+                                                   "inside 'a', inside 'c'"});
 }
 
 // docs/PLAN.md decision 137: a static library inside dynamic ones alone does not exist for the consumer
@@ -2213,6 +2283,21 @@ TEST(static_copies, hidden_packages_are_inside_dynamic_libraries_alone)
 
     // a library of headers only is never hidden
     b.libraries.clear();
+    EXPECT_TRUE(hidden_packages(packages).empty());
+    b.libraries = {"b"};
+
+    // of [deps] with link = false (docs/PLAN.md decision 167): as if not there; hidden also when no dynamic library holds it
+    b.unlinked = true;
+    EXPECT_EQ(hidden_packages(packages), (std::set<std::string>{"b"}));
+    packaged d = package("d", "static", false, {{&pb, {{"d", "d"}}, {}, {}, {}, {}}});
+    d.unlinked = true;
+    packages.push_back(&d);
+    EXPECT_EQ(hidden_packages(packages), (std::set<std::string>{"b", "d"}));
+    // held by an existing static library's products: it exists
+    s.products[0].libraries.push_back({"d", "d"});
+    EXPECT_EQ(hidden_packages(packages), (std::set<std::string>{"b"}));
+    // a dynamic one exists anyway
+    b.linkage = "dynamic";
     EXPECT_TRUE(hidden_packages(packages).empty());
 }
 

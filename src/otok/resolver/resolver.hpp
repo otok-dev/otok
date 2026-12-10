@@ -106,6 +106,9 @@ struct resolution
     std::map<std::string, language_standards, std::less<>> tool_standards;
     // The tools the project delivers (otok-toml.md 7.1): library → the id of its tool package, the same in each tool graph.
     std::map<std::string, std::string, std::less<>> delivered_tools;
+    // The libraries of [deps] with `link = false` (otok-toml.md 5, docs/PLAN.md decision 167): their entries do not make them
+    // exist for the consumer.
+    std::set<std::string, std::less<>> not_linked;
     bool several_targets = false;             // packages are named `<library>@<target>`
     // the systems resolved, sorted (otok-lock.md 2): the graphs of an environment of another system are not here
     std::vector<std::string> systems;
@@ -136,7 +139,7 @@ std::optional<std::string> policy_refusal(license_expression const& license, lic
 bool check_license_policy(resolution const& r, license_policy const& policy, diagnostics& diags);
 
 // The libraries of `target` that exist for the consumer only inside dynamic libraries (otok-toml.md 5), in the configuration:
-// static, not in [deps], their code held by no product of a library existing for the consumer. The packager finds the
+// static, not in [deps] (or there with `link = false`), their code held by no product of a library existing for the consumer. The packager finds the
 // same from what was built (hidden_packages); `otok metadata` tells them before.
 std::set<std::string> inside_dynamic_alone(resolution const& r, std::size_t configuration, std::string_view target, target_info const& info);
 

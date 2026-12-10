@@ -46,8 +46,10 @@ struct packaged
     std::vector<std::string> platforms{};    // of the target, those it is built for (otok-toml.md 6)
     // the copies of static libraries (otok-toml.md 5, docs/PLAN.md decision 136): the project names it in [deps]; why it is
     // static where the target table prefers dynamic ("" when it is not); a dynamic library: the static libraries inside it;
-    // copies of it not reported (`independent-copies` of its recipe, docs/PLAN.md decision 154)
+    // copies of it not reported (`independent-copies` of its recipe, docs/PLAN.md decision 154). `direct` is false for an
+    // entry with `link = false`, which sets `unlinked` (docs/PLAN.md decision 167)
     bool direct = false;
+    bool unlinked = false;
     bool independent_copies = false;
     std::string linkage_fallback{};
     std::vector<std::string> static_inside{};
@@ -68,7 +70,8 @@ struct static_copies
 static_copies check_static_copies(std::span<packaged const* const> packages);
 
 // The static libraries of an output that do not exist for its consumer (otok-toml.md 5, docs/PLAN.md decision 137): not in
-// [deps], their code held by no product of a library that exists (one of [deps], a dynamic one, or one their products hold).
+// [deps], their code held by no product of a library that exists (one of [deps], a dynamic one, or one their products hold);
+// and a static one of [deps] with `link = false` that would not exist without its entry (docs/PLAN.md decision 167).
 std::set<std::string> hidden_packages(std::span<packaged const* const> packages);
 
 // The package entry of every built target package, one per target its slices belong to; tool

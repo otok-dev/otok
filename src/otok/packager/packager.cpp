@@ -368,7 +368,9 @@ result<std::vector<packaged>> package_all(resolution const& r, std::size_t confi
             pk.bundle_data = bp.bundle_data;
             pk.cmake = bp.cmake;
             if (!mine.slices.empty()) pk.linkage = mine.slices.front().spec.linkage;
-            pk.direct = std::ranges::any_of(p->required_by, [](package_requirement const& q) { return q.requester == "otok.toml"; });
+            bool const in_deps = std::ranges::any_of(p->required_by, [](package_requirement const& q) { return q.requester == "otok.toml"; });
+            pk.unlinked = in_deps && r.not_linked.contains(bp.library);
+            pk.direct = in_deps && !pk.unlinked;
             pk.independent_copies = rec.independent_copies;
             for (auto const& [platform, why] : p->configurations[configuration].linkage_fallback) {
                 if (target->info().find_platform(platform)) {
@@ -652,7 +654,9 @@ static_copies check_static_copies(std::span<packaged const* const> packages)
         std::string message = copies + "; " + in_quotes(lib->library) + " is static as the target table falls back (" + lib->linkage_fallback
             + "), which nobody chose. Choose one: [deps." + lib->library + "] linkage = \"static\" takes the copies; linkage = \"static\" for "
             + holders + " in [deps.<library>] or a profile's deps.<library> puts none inside them";
-        if (lib->direct) message += "; or leave " + in_quotes(lib->library) + " out of [deps] if it is there only for its version or flags";
+        if (lib->direct) {
+            message += "; or [deps." + lib->library + "] link = false if it is there only for its version, options, flags or data";
+        }
         out.errors.push_back(std::move(message));
     }
     return out;
@@ -673,7 +677,9 @@ std::set<std::string> hidden_packages(std::span<packaged const* const> packages)
     for (packaged const* p : packages) inside.insert(p->static_inside.begin(), p->static_inside.end());
     std::set<std::string> hidden;
     for (packaged const* p : packages) {
-        if (!exists.contains(p->library) && inside.contains(p->library)) hidden.insert(p->library);
+        // a library of [deps] with `link = false` also when no dynamic library holds it: named for its data alone (docs/PLAN.md
+        // decision 167)
+        if (!exists.contains(p->library) && (inside.contains(p->library) || p->unlinked)) hidden.insert(p->library);
     }
     return hidden;
 }

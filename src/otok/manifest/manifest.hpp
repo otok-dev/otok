@@ -69,6 +69,9 @@ struct dependency
     std::optional<std::string> linkage;                 // "static", "dynamic"; for a tool dependency, dynamic asked for (otok-toml.md 7)
     language_standards standards;                       // tool dependencies only (otok-toml.md 5.1)
     bool bundle_data = false;                           // its data files as resources (otok-toml.md 6); never for tool dependencies
+    // `link = false` (otok-toml.md 5, 6, docs/PLAN.md decision 167): the consumer does not link it, the entry does not make it
+    // exist for the consumer; never false for tool dependencies
+    bool link = true;
     // built for the machine and copied into the tools output (otok-toml.md 7.1): none, every program of the recipe's
     // [tool] programs (`deliver = true`, an empty list here) or the programs named
     std::optional<std::vector<std::string>> deliver;
