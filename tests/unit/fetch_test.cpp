@@ -473,6 +473,33 @@ TEST(locations, archive_order)
     EXPECT_EQ(archive_locations("abc", "https://x/a", {}, {}, ""), std::vector<std::string>{"https://x/a"});
 }
 
+// The two parts of the locations, between which the stores of the build cache are asked (cache.md 3.1, 4, 12.5)
+TEST(locations, levels_around_the_stores)
+{
+    input_mirrors const machine{{"https://assets/{sha256}"}, {{"https://github.com/", "https://proxy/github/"}}};
+    auto archives = archive_locations_by_level("abc", "https://github.com/a.tar.gz", {}, {.machine = machine}, "");
+    EXPECT_EQ(archives.mirrored, (std::vector<std::string>{"https://assets/abc", "https://proxy/github/a.tar.gz"}));
+    EXPECT_EQ(archives.own, std::vector<std::string>{"https://github.com/a.tar.gz"});
+    auto repository = git_locations_by_level("https://github.com/x/y.git", {.machine = machine}, "");
+    EXPECT_EQ(repository.rewritten, std::vector<std::string>{"https://proxy/github/x/y.git"});
+    EXPECT_EQ(repository.own, "https://github.com/x/y.git");
+    input_mirrors only = machine;
+    only.mirrors_only = true;
+    EXPECT_EQ(git_locations_by_level("https://github.com/x/y.git", {.machine = only}, "").own, "");
+}
+
+// Repositories of this machine, whose commits are pushed only with push-local (cache.md 12.5)
+TEST(locations, local_git_urls)
+{
+    EXPECT_TRUE(is_local_git_url("file:///srv/repo.git"));
+    EXPECT_TRUE(is_local_git_url("/srv/repo.git"));
+    EXPECT_TRUE(is_local_git_url("C:/repos/x"));
+    EXPECT_TRUE(is_local_git_url("../x"));
+    EXPECT_FALSE(is_local_git_url("https://github.com/x/y.git"));
+    EXPECT_FALSE(is_local_git_url("ssh://git@host/x"));
+    EXPECT_FALSE(is_local_git_url("git@github.com:x/y.git"));
+}
+
 TEST(locations, the_project_comes_first)
 {
     input_mirrors const project{{}, {{"https://archives.boost.io/release/1.92.0/source/boost_1_92_0.tar.bz2", "https://mine/boost.tar.bz2"}}};

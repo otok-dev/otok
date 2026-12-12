@@ -145,32 +145,63 @@ std::optional<std::string> url_rewrite_problem(url_rewrite const& rule)
     return std::nullopt;
 }
 
-std::vector<std::string> archive_locations(std::string const& sha256, std::string const& url, std::span<std::string const> mirrors,
+archive_location_levels archive_locations_by_level(std::string const& sha256, std::string const& url, std::span<std::string const> mirrors,
     fetch_locations const& where, std::string_view library)
 {
     std::vector<std::string> own{url};
     own.insert(own.end(), mirrors.begin(), mirrors.end());
-    std::vector<std::string> out;
+    archive_location_levels levels;
+    std::vector<std::string>& out = levels.mirrored;
     // the machine's mirrors-only leaves the machine alone: a project cannot lead it elsewhere
     bool const machine_only = where.machine.only_for(library);
     if (!machine_only) add_archive(out, where.project, sha256, own);
     add_archive(out, where.machine, sha256, own);
     if (!machine_only && !where.project.only_for(library)) {
-        for (std::string const& u : own) add(out, u);
+        for (std::string const& u : own) {
+            if (std::ranges::find(out, u) == out.end()) add(levels.own, u);
+        }
     }
+    return levels;
+}
+
+std::vector<std::string> archive_locations(std::string const& sha256, std::string const& url, std::span<std::string const> mirrors,
+    fetch_locations const& where, std::string_view library)
+{
+    archive_location_levels levels = archive_locations_by_level(sha256, url, mirrors, where, library);
+    std::vector<std::string> out = std::move(levels.mirrored);
+    out.insert(out.end(), levels.own.begin(), levels.own.end());
     return out;
 }
 
-std::vector<std::string> git_locations(std::string const& url, fetch_locations const& where, std::string_view library)
+git_location_levels git_locations_by_level(std::string const& url, fetch_locations const& where, std::string_view library)
 {
-    std::vector<std::string> out;
+    git_location_levels levels;
+    std::vector<std::string>& out = levels.rewritten;
     bool const machine_only = where.machine.only_for(library);
     if (!machine_only) {
         if (auto rewritten = rewrite_url(url, where.project.rewrites)) add(out, std::move(*rewritten));
     }
     if (auto rewritten = rewrite_url(url, where.machine.rewrites)) add(out, std::move(*rewritten));
-    if (!machine_only && !where.project.only_for(library)) add(out, url);
+    if (!machine_only && !where.project.only_for(library) && std::ranges::find(out, url) == out.end()) levels.own = url;
+    return levels;
+}
+
+std::vector<std::string> git_locations(std::string const& url, fetch_locations const& where, std::string_view library)
+{
+    git_location_levels levels = git_locations_by_level(url, where, library);
+    std::vector<std::string> out = std::move(levels.rewritten);
+    if (!levels.own.empty()) out.push_back(std::move(levels.own));
     return out;
+}
+
+bool is_local_git_url(std::string_view url)
+{
+    if (url.starts_with("file:")) return true;
+    if (url.find("://") != std::string_view::npos) return false;
+    // the short ssh form user@host:path, not a drive letter
+    std::size_t const colon = url.find(':');
+    std::size_t const slash = url.find_first_of("/\\");
+    return colon == std::string_view::npos || colon == 1 || (slash != std::string_view::npos && slash < colon);
 }
 
 std::optional<std::string> asset_mirror_problem(std::string_view t)

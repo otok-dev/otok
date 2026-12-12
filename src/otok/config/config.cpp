@@ -168,6 +168,8 @@ std::optional<config_file> parse_config(std::string_view content, std::string co
             }
             store.push = s.boolean("push").value_or(false);
             store.push_local = s.boolean("push-local").value_or(false);
+            store.sources = s.boolean("sources").value_or(true);
+            store.publish_sources = s.boolean("publish-sources").value_or(false);
             if (auto token = s.string("token-file")) {
                 if (token->empty()) s.error(s.position("token-file"), s.describe("token-file") + " must not be empty");
                 store.token_file = std::move(*token);
@@ -287,18 +289,30 @@ std::optional<machine_config> resolve_config(config_file const& file, environmen
         }
         return urls;
     };
+    // OTOK_BUILD_CACHE_PUBLISH_SOURCES: `publish-sources` of every store of the variables
+    bool variable_publish = false;
+    if (auto publish = non_empty(env, "OTOK_BUILD_CACHE_PUBLISH_SOURCES")) {
+        auto value = parse_flag(*publish);
+        if (!value) diags.error({}, "OTOK_BUILD_CACHE_PUBLISH_SOURCES must be 1, 0, true, false, yes or no, not '" + *publish + "'");
+        else variable_publish = *value;
+    }
+    auto const of_variables = [&](std::string const& url, bool push) {
+        build_cache_store s{url, push, false, {}, variable_token};
+        s.publish_sources = variable_publish;
+        return s;
+    };
     if (auto stores = env("OTOK_BUILD_CACHE")) {
         c.build_caches.clear();
         for (std::string const& url : urls_of(*stores)) {
             if (auto problem = build_cache_url_problem(url)) diags.error({}, "OTOK_BUILD_CACHE " + *problem);
-            c.build_caches.push_back({url, false, false, {}, variable_token});
+            c.build_caches.push_back(of_variables(url, false));
         }
     }
     if (auto pushed = non_empty(env, "OTOK_BUILD_CACHE_PUSH")) {
         if (auto problem = build_cache_url_problem(*pushed)) diags.error({}, "OTOK_BUILD_CACHE_PUSH " + *problem);
         auto const it = std::ranges::find(c.build_caches, *pushed, &build_cache_store::url);
         if (it != c.build_caches.end()) it->push = true;
-        else c.build_caches.push_back({*pushed, true, false, {}, variable_token});
+        else c.build_caches.push_back(of_variables(*pushed, true));
     }
 
     c.visual_studio = non_empty(env, "OTOK_VISUAL_STUDIO").value_or(file.visual_studio.value_or(""));

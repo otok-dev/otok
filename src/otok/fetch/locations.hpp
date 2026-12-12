@@ -56,9 +56,33 @@ std::optional<std::string> url_rewrite_problem(url_rewrite const& rule);
 std::vector<std::string> archive_locations(std::string const& sha256, std::string const& url, std::span<std::string const> mirrors,
     fetch_locations const& where, std::string_view library);
 
+// The same locations in two parts, between which the stores of the shared build cache are asked (cache.md 3.1): those of
+// the project's and the machine's mirrors, then the recipe's own `url` and `mirrors` (none of them in the first part).
+struct archive_location_levels
+{
+    std::vector<std::string> mirrored;
+    std::vector<std::string> own;
+};
+
+archive_location_levels archive_locations_by_level(std::string const& sha256, std::string const& url, std::span<std::string const> mirrors,
+    fetch_locations const& where, std::string_view library);
+
 // The URLs a git repository of `library` is fetched from, in order (cache.md 4): rewritten by the
 // project, by the machine, then the URL itself, as mirrors-only allows.
 std::vector<std::string> git_locations(std::string const& url, fetch_locations const& where, std::string_view library);
+
+// The same in two parts, between which the stores of the shared build cache are asked (cache.md 4, 12.5): the URLs the
+// project and the machine rewrite it to, then the URL itself (empty when mirrors-only drops it or a rewrite gave it).
+struct git_location_levels
+{
+    std::vector<std::string> rewritten;
+    std::string own;
+};
+
+git_location_levels git_locations_by_level(std::string const& url, fetch_locations const& where, std::string_view library);
+
+// Whether a git URL names a repository of this machine: a file: URL or a path, not https, ssh or the short ssh form.
+bool is_local_git_url(std::string_view url);
 
 // What is wrong with an asset-mirror template, as the end of a message: "must hold …".
 std::optional<std::string> asset_mirror_problem(std::string_view url_template);

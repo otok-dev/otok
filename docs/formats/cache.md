@@ -70,12 +70,14 @@ A missing archive is downloaded from the first of these locations that gives a f
    replaced, then `url` and each of `mirrors` (`recipe-toml.md` 4) rewritten by the project's
    `url-rewrite`, those a rule matches;
 2. the machine's locations (`config.toml`), in the same way;
-3. `url` and then each of `mirrors` as the recipe has them.
+3. the stores of the shared build cache that hold input archives, in their order (12.5);
+4. `url` and then each of `mirrors` as the recipe has them.
 
-`mirrors-only` of the project, for all inputs or for the input's library, drops 3. `mirrors-only` of
-the machine drops 1 and 3.
+`mirrors-only` of the project, for all inputs or for the input's library, drops 4. `mirrors-only` of
+the machine drops 1 and 4. A location named twice is tried once, where it comes first.
 
-A network or HTTP error, or a file with another hash, moves on to the next location. When none is
+A network or HTTP error, or a file with another hash, moves on to the next location (a store that
+fails is a warning too, 12.5). When none is
 left, the error names every location tried and what went wrong with each. Downloads of different
 archives run at once; the locations of one archive are tried one after another.
 
@@ -103,8 +105,9 @@ The refs keep the fetched commits from being pruned by git. Submodules (`submodu
 
 The URL of the repository is tried with these steps as rewritten by the project's `url-rewrite`
 (`otok-toml.md` 10), then as rewritten by the machine's (`config.md` 2.1), then as it is;
-`mirrors-only` drops locations as for archives (3.1). A failure of all three steps, or a tag that
-points to another commit, moves on to the next URL; the error names each. The repository and its key
+`mirrors-only` drops locations as for archives (3.1). Between the rewritten URLs and the URL itself,
+the stores of the shared build cache are asked for the commit (12.5). A failure of all three steps, or
+a tag that points to another commit, moves on to the next location; the error names each. The repository and its key
 belong to the URL as the lock has it, wherever its commits were fetched from.
 
 git runs with the user's environment (credentials, SSH agent, proxies) and never prompts
@@ -313,9 +316,10 @@ cached is an error.
 
 ## 12. Shared build cache
 
-An organization may share slice entries among its machines and its CI through stores of its own, which `build-cache`
-of `config.md` names (2.3). There is no public one: built output never leaves the trust boundary of whoever runs the
-store (DESIGN 3). A store changes where a slice entry comes from, never what it is, so it enters no key.
+An organization may share slice entries, and the input archives they are built from (12.5), among its machines and its CI
+through stores of its own, which `build-cache` of `config.md` names (2.3). There is no public one: built output never leaves
+the trust boundary of whoever runs the store (DESIGN 3). A store changes where a slice entry or an input comes from, never
+what it is, so it enters no key.
 
 ### 12.1 Layout of a store
 
@@ -325,7 +329,7 @@ descriptors are not Bazel's; nginx with WebDAV; a generic Artifactory repository
 
 ```text
 <base>/
-├── cas/<sha256>        # the archive of a slice entry, named by its own SHA-256 (64 hex digits)
+├── cas/<sha256>        # the archive of a slice entry, or an input archive (12.5), named by its own SHA-256 (64 hex digits)
 └── ac/<slice key>      # the descriptor of the slice: the full 64 hex digits of its key (cache-key.md 3)
 ```
 
@@ -373,7 +377,8 @@ tried once more a second later: the first connection of a newly installed otok m
 store that cannot be reached then (a network error, an HTTP status other than `200` and `404`) is a warning once per
 command and is not asked again in that command.
 
-Stores are not used with `--offline` or `--frozen` (6.1) and by `otok fetch`, which fetches inputs for building offline.
+Stores are not used with `--offline` or `--frozen` (6.1). `otok fetch`, which fetches inputs for building offline, asks them
+for input archives (12.5), not for slices.
 `otok publish` asks them for the slices of the dependencies of its builds as `install` does, and pushes what it builds;
 never for the slices of the recipes it publishes in that run (those of its `--all` or `DIR` arguments, published already or
 not), told by the hashes of their trees (`recipe-hash.md`): its builds say that those build on this machine, so they come
@@ -419,3 +424,53 @@ not send the token to another host. The token is never written into a log, a mes
 
 A network error or another status (`401`, `5xx`) is a warning naming the store and the request, and the store is not
 asked again in that command (12.2): its slices are built.
+
+### 12.5 Inputs
+
+A store holds input archives too (the files of 3: an archive of `[source]`, a `[[resource]]` file), unless `sources = false`
+(`config.md` 2.3): `cas/<sha256>` is the file itself, named by its SHA-256 as in `downloads/sha256/`, with no descriptor in
+`ac/`. Its name is the hash the recipe and the lock give, so the store is asked for it directly, and archives of slices
+share `cas/` with them, both named by their contents.
+
+**Reading.** The stores are locations of an archive after the mirrors of the project and the machine and before the
+recipe's own (3.1). A file the store gives is checked against the hash as a download is; one with other contents is a
+warning naming the store, and the next location is tried. `404` (or no file in a directory store) is a miss, said only
+in the error that no location gave the file. A store that cannot be reached is a warning once and is not asked again in
+the command (12.2). A directory store's file is marked as used as its descriptors are (12.1). They are asked by
+`install`, `update` and `fetch`, not with `--offline`, `--frozen` or `--no-build-cache`.
+
+`otok publish` takes the inputs of the recipes it publishes (those of 12.2) from a store only when the store has
+`publish-sources = true` (`config.md` 2.3), or from every store with `--sources-from-build-cache`: their own locations must
+serve them, and a file in a store tells that its hash is right, not that its `url` still serves it. Either is for an
+organization whose stores were filled from those locations, such as its own publisher's. The inputs of their dependencies come
+from the stores as in an install.
+
+**Pushing.** A store with `push = true` receives every archive this machine downloaded from another location, once its
+hash matched, as `cas/<sha256>` when absent (`HEAD`, then `PUT` with `If-None-Match: *`, 12.4; in a directory, written under
+`tmp/` and renamed without replacing). An archive whose `url` is a `file:` URL of this machine is pushed only with
+`push-local = true`. Uploads run while the command goes on; it waits for them before garbage collection and its end, and a
+failed upload is a warning. `otok cache push` uploads the archives of the project's inputs that the local cache holds, of
+the given libraries or all.
+
+**Git commits.** A store holds the commits of git inputs too (sources, resources, recipe trees and their submodules), each as
+the pack of the commit alone: the commit, its trees and its blobs, no history, git's own format (a pack of one snapshot
+weighs about what a `tar.gz` of it does; its objects are compressed one by one). The pack is `cas/<sha256 of the pack>`
+and its descriptor (12.1) `ac/<key>`, the key the SHA-256 of `git-commit:<commit>` (the full hash): the commit addresses its
+contents, so the URL is not in the key and a fork or mirror holding the commit finds the same pack.
+
+- Reading: asked after the rewritten URLs and before the URL itself (4). The descriptor is read, the pack downloaded and
+  checked against `archive` and `size`, then indexed (`git index-pack`) in a new bare repository under `tmp/`, which checks
+  the hash of every object; that repository must hold the commit, and the commit is fetched from it into `git/<url key>/`
+  with depth 1 (`refs/otok/<commit>`, the commit marked shallow), which takes its objects alone, whatever else the pack
+  holds. Since the commit's hash covers its tree and the tree every file, a pack git takes gives exactly the commit
+  upstream has: no trust in the pushers is needed. A tag is not checked against a store: the commit is what the lock names.
+  A pack that fails is a warning naming the store, and the next location is tried.
+- Pushing: a store with `push = true` receives the pack of every commit this machine fetched from another location, made
+  by fetching the commit with depth 1 into a new bare repository under `tmp/`, when the store has no descriptor of it; a
+  repository of this machine (a `file:` URL or a path) only with `push-local = true`. Packs of one commit made on two
+  machines may differ in their bytes, and any of them is right: a second pack is never pushed and never warned of.
+  `otok cache push` uploads the commits of the project's git inputs that the local cache holds.
+- Recipe trees: the stores are given to the cache before the resolution of `install`, `update`, `fetch` and `otok cache`,
+  so the trees of recipes from git come from them too. `otok publish` fetches the trees of the recipes it publishes itself,
+  from their remotes and without the stores, before it builds (the publication says that the remote serves them); their git
+  sources follow the rule of their archives above.

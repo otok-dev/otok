@@ -36,6 +36,8 @@ struct build_cache_store
     bool push_local = false;        // also those of sources and recipes of paths of this machine
     std::string token_file;         // config.toml: the file of the bearer token, `~/` expanded; empty: none
     std::string token;              // OTOK_BUILD_CACHE_TOKEN; empty: none. Never printed
+    bool sources = true;            // also input archives: asked for them, given those downloaded (cache.md 12.5)
+    bool publish_sources = false;   // otok publish takes the inputs of the recipes it publishes from it too (cache.md 12.5)
 };
 
 // What config.toml says; keys it does not set are empty.

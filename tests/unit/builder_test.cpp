@@ -3436,6 +3436,25 @@ TEST_F(builder_test, publish_takes_dependencies_from_a_build_cache)
     states = slices();
     EXPECT_EQ(states["b"], "building built") << out.str();
     EXPECT_EQ(states["a"], "building built") << out.str();
+
+    // input archives (cache.md 12.5): the source a publication downloads is pushed (with push-local: its URL is a file here)
+    std::ofstream{config} << "[[build-cache]]\nurl = \"" << url << "\"\npush = true\npush-local = true\n";
+    ASSERT_EQ(run({"clean"}), 0) << err.str();
+    ASSERT_EQ(run({"publish", "--index", index_arg, "--publisher", "p", "--dry-run", "recipes/a", "--format", "json"}), 0) << err.str();
+    EXPECT_TRUE(std::filesystem::exists(store.path() / "cas" / hashes["a"])) << err.str();
+    // ... and never taken from the store for the recipe published, unless --sources-from-build-cache
+    std::filesystem::path const source = upstream.path() / "a-1.0.tar.gz";
+    std::filesystem::rename(source, upstream.path() / "a-1.0.tar.gz.away");
+    ASSERT_EQ(run({"clean"}), 0) << err.str();
+    EXPECT_NE(run({"publish", "--index", index_arg, "--publisher", "p", "--dry-run", "recipes/a", "--format", "json"}), 0);
+    ASSERT_EQ(run({"clean"}), 0) << err.str();
+    EXPECT_EQ(run({"publish", "--index", index_arg, "--publisher", "p", "--dry-run", "recipes/a", "--sources-from-build-cache", "--format", "json"}), 0)
+        << err.str();
+    // ... or with `publish-sources` of the store
+    std::ofstream{config} << "[[build-cache]]\nurl = \"" << url << "\"\npublish-sources = true\n";
+    ASSERT_EQ(run({"clean"}), 0) << err.str();
+    EXPECT_EQ(run({"publish", "--index", index_arg, "--publisher", "p", "--dry-run", "recipes/a", "--format", "json"}), 0) << err.str();
+    std::filesystem::rename(upstream.path() / "a-1.0.tar.gz.away", source);
 }
 
 // ---- the work directories of dev slices (otok-dev-toml.md 4)
@@ -3563,7 +3582,10 @@ TEST_F(builder_test, shares_slices_through_a_build_cache)
     EXPECT_NE(err.str().find("pushed b 2.0 for " + slice + " to '" + url + "'\n"), std::string::npos) << err.str();
     EXPECT_NE(err.str().find("pushed a 1.0 for " + slice + " to '" + url + "'\n"), std::string::npos) << err.str();
     ASSERT_EQ(files_in(store.path() / "ac"), 2u);
-    EXPECT_EQ(files_in(store.path() / "cas"), 2u);
+    // the archives of both slices and both sources (cache.md 12.5)
+    EXPECT_EQ(files_in(store.path() / "cas"), 4u);
+    EXPECT_TRUE(std::filesystem::exists(store.path() / "cas" / hashes["b"]));
+    EXPECT_NE(err.str().find("pushed " + urls["b"] + " to '" + url + "'\n"), std::string::npos) << err.str();
     for (auto const& d : std::filesystem::directory_iterator{store.path() / "ac"}) {
         std::string const text = read_file(d.path()).value_or("?");
         EXPECT_EQ(d.path().filename().string().size(), 64u);
@@ -3601,6 +3623,8 @@ TEST_F(builder_test, shares_slices_through_a_build_cache)
     std::filesystem::remove_all(store.path() / "cas");
     ASSERT_EQ(run({"cache", "push"}), 0) << err.str();
     EXPECT_NE(out.str().find("pushed: 2, in the stores already: 0, not pushed: 0"), std::string::npos) << out.str();
+    // the sources were not fetched: the slices came from the store
+    EXPECT_NE(out.str().find("inputs pushed: 0\n"), std::string::npos) << out.str();
     ASSERT_EQ(run({"cache", "push", "b"}), 0) << err.str();
     EXPECT_NE(out.str().find("pushed: 0, in the stores already: 1, not pushed: 0"), std::string::npos) << out.str();
     EXPECT_EQ(run({"cache", "push", "zlib"}), 1);
@@ -3625,6 +3649,14 @@ TEST_F(builder_test, shares_slices_through_a_build_cache)
     ASSERT_EQ(run({"install"}), 0) << err.str();
     EXPECT_NE(err.str().find("does not have the SHA-256 and size its descriptor names; not taken"), std::string::npos) << err.str();
     EXPECT_NE(err.str().find("built b 2.0 for " + slice), std::string::npos) << err.str();
+    // ... its source downloaded and pushed; damaged in the store, a warning and the source's own location (cache.md 12.5)
+    EXPECT_EQ(sha256_file(store.path() / "cas" / hashes["b"]).value_or("?"), hashes["b"]);
+    ASSERT_TRUE(write_file_atomic(store.path() / "cas" / hashes["b"], "junk"));
+    ASSERT_EQ(run({"clean"}), 0) << err.str();
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_NE(err.str().find("warning: the build cache '" + url + "': cas/" + hashes["b"] + " does not have that SHA-256\n"), std::string::npos)
+        << err.str();
+    EXPECT_NE(err.str().find("downloading " + urls["b"]), std::string::npos) << err.str();
 
     // --no-build-cache: the local cache alone
     ASSERT_EQ(run({"clean"}), 0) << err.str();

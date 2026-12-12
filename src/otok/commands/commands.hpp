@@ -80,6 +80,8 @@ struct command_context
     std::vector<build_cache_use> const* build_caches = nullptr;
     // The recipes a nested build of otok publish builds here, never taken from the stores (build_settings::built_here).
     std::set<std::string> built_here{};
+    // otok publish --sources-from-build-cache: the sources of those recipes may come from the stores too (cache.md 12.5).
+    bool sources_from_build_cache = false;
     // The project's [tool-deps] are built as roots: the project `otok publish` builds a tool recipe with
     // (docs/PLAN.md decision 78).
     bool tool_roots = false;

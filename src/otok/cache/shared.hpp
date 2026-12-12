@@ -68,9 +68,19 @@ public:
     // Uploads `archive` as cas/<d.archive>, then `d` as ac/<key>, each only when absent (cache.md 12.3).
     result<push_outcome> push(std::string const& key, std::filesystem::path const& archive, entry_descriptor const& d) const;
 
+    // cas/<sha256> into `file` (written from scratch), checked against `sha256`: an input archive of the stores (cache.md
+    // 12.5). False when the store does not have it, or is not asked again in this command; an error, with nothing left at
+    // `file`, when it cannot be reached or gives other contents.
+    result<bool> fetch_file(std::string const& sha256, std::filesystem::path const& file) const;
+
+    // Uploads `file`, whose SHA-256 is `sha256`, as cas/<sha256> when the store does not have it (cache.md 12.5). True when
+    // this upload added it.
+    result<bool> put_file(std::string const& sha256, std::filesystem::path const& file) const;
+
 private:
     struct state;
     explicit shared_store(std::shared_ptr<state const> s);
+    result<bool> put_cas(std::string const& sha256, std::filesystem::path const& file, std::string const& content_type) const;
     std::shared_ptr<state const> state_;
 };
 

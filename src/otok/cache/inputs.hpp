@@ -23,6 +23,7 @@ struct input_request
     locked_location location;   // archive or git
     bool unpack = true;         // an archive: unpacked into sources/, or kept as the downloaded file
     std::string library{};      // whose input it is (mirrors-only of some libraries)
+    bool from_stores = true;    // may be taken from every store of the build cache (cache_download::from_stores)
 };
 
 // Makes every input available in the cache: archives are downloaded (several at once) and unpacked,

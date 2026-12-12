@@ -39,6 +39,7 @@
 #include "otok/core/jobserver.hpp"
 #include "otok/core/sandbox.hpp"
 #include "otok/core/sha256.hpp"
+#include "otok/core/tree_hash.hpp"
 #include "otok/fetch/git.hpp"
 #include "otok/index/check.hpp"
 #include "otok/index/index.hpp"
@@ -303,6 +304,7 @@ struct project
     machine_config config;
     std::optional<cache_store> cache;
     std::optional<file_lock> held;        // the project's lock (cache.md 6.3), for as long as the command works in it
+    std::optional<std::vector<build_cache_use>> stores;  // of the shared build cache, opened once (project_stores)
     std::optional<git_tool> git;
     dev_manifest dev;                    // otok.dev.toml, unless --no-dev (otok-dev-toml.md)
     std::optional<resolution> dev_full;   // the resolution with its recipes, when it names one (3)
@@ -525,6 +527,8 @@ bool load_dev(project& p, command_context& ctx, recipe_provider& provider, resol
 
 // Loads otok.toml and otok.lock and resolves. `unlocked`: libraries resolved without the lock's
 // preference; `use_lock = false` ignores the lock entirely (`otok update`); `dev`: with otok.dev.toml.
+void use_source_stores(parsed_command const& cmd, project& p, command_context& ctx);
+
 std::unique_ptr<project> load_project(command_context& ctx, parsed_command const& cmd, bool use_lock,
     std::vector<std::string> const& unlocked, diagnostics& diags, bool dev = false)
 {
@@ -540,6 +544,7 @@ std::unique_ptr<project> load_project(command_context& ctx, parsed_command const
     cache_notices notices{
         .waiting = [&ctx](std::string const& what) { ctx.err << "note: " << what << "\n"; },
         .fetching = [&ctx](std::string const& what) { ctx.err << what << "\n"; },
+        .warning = [&ctx](std::string const& what) { warn(ctx, what); },
     };
     auto cache = ctx.cache ? ctx.cache->session(std::move(notices)) : cache_store::open(config->cache_dir, std::move(notices));
     if (!cache) {
@@ -566,6 +571,8 @@ std::unique_ptr<project> load_project(command_context& ctx, parsed_command const
     p.m = std::move(*m);
     p.config = std::move(*config);
     p.cache = std::move(*cache);
+    // the stores of the build cache hold inputs too (cache.md 12.5), for the commands that fetch them
+    if (cmd.command == "install" || cmd.command == "update" || cmd.command == "fetch" || cmd.command == "cache") use_source_stores(cmd, p, ctx);
     if (auto found = find_git(current_environment(), p.config.git)) {
         p.git = std::move(*found);
         for (auto const& [name, value] : ctx.git_env) p.git->env[name] = value;
@@ -884,6 +891,14 @@ std::optional<project_inputs> plan_project_inputs(project& p, lock_file const& l
     bool everything, command_context& ctx, diagnostics& diags)
 {
     project_inputs out;
+    // a recipe otok publish publishes (built_here): its inputs come from their own locations, which the publication says
+    // serve them, from the stores of the build cache only with `publish-sources`, unless --sources-from-build-cache (cache.md 12.5)
+    auto const published_here = [&](resolved_package const& pkg) {
+        if (!ctx.nested || ctx.built_here.empty() || ctx.sources_from_build_cache) return false;
+        if (!pkg.chosen.recipe_sha256.empty()) return ctx.built_here.contains(pkg.chosen.recipe_sha256);
+        auto hash = tree_hash(pkg.chosen.dir);  // a recipe of a path, as the builder hashes it
+        return hash && ctx.built_here.contains(*hash);
+    };
     auto const add = [&](resolved_package const& pkg, locked_package const* locked, bool tool) {
         if (!locked || (!everything && pkg.configurations[p.configuration].platforms.empty())) return;
         std::string const name = (tool ? "tool " : "") + package_label(pkg, tool, p.built().tool_packages);
@@ -919,7 +934,7 @@ std::optional<project_inputs> plan_project_inputs(project& p, lock_file const& l
             dependency const* entry = tool ? p.m.find_tool_dep(pkg.library) : p.m.find_dep(pkg.library);
             if (entry && entry->source_path) in.source = (ctx.project_dir / path_from_utf8(*entry->source_path)).lexically_normal();
         } else {
-            out.requests.push_back({name + " source", locked->source, true, pkg.library});
+            out.requests.push_back({name + " source", locked->source, true, pkg.library, !published_here(pkg)});
             out.targets.emplace_back(key, std::string{});
         }
         for (locked_resource const& res : locked->resources) {
@@ -935,7 +950,8 @@ std::optional<project_inputs> plan_project_inputs(project& p, lock_file const& l
                 }
                 if (!needed) continue;
             }
-            out.requests.push_back({name + " resource " + in_quotes(res.name), res.location, it == declared.end() || it->unpack, pkg.library});
+            out.requests.push_back({name + " resource " + in_quotes(res.name), res.location, it == declared.end() || it->unpack, pkg.library,
+                !published_here(pkg)});
             out.targets.emplace_back(key, res.name);
         }
     };
@@ -1177,9 +1193,17 @@ std::vector<build_cache_use> open_build_caches(parsed_command const& cmd, machin
             warn(ctx, store.error().message + "; it is not used");
             continue;
         }
-        stores.push_back({std::move(*store), s.push, s.push_local});
+        stores.push_back({std::move(*store), s.push, s.push_local, s.sources, s.publish_sources});
     }
     return stores;
+}
+
+// The stores of the project's command, opened once: those of its slices and of its input archives share what they found out
+// (a store out of reach is asked no more in the command).
+std::vector<build_cache_use> const& project_stores(parsed_command const& cmd, project& p, command_context& ctx)
+{
+    if (!p.stores) p.stores = open_build_caches(cmd, p.config, ctx);
+    return *p.stores;
 }
 
 // The user named in the descriptors of pushes (cache.md 12.1).
@@ -1190,6 +1214,27 @@ std::string push_user(command_context& ctx)
     }
     return {};
 }
+
+// The stores holding input archives and git commits (cache.md 12.5), given to the project's cache before anything is fetched:
+// the recipe trees of the resolution too.
+void use_source_stores(parsed_command const& cmd, project& p, command_context& ctx)
+{
+    std::vector<source_store> sources;
+    for (build_cache_use const& s : project_stores(cmd, p, ctx)) {
+        if (s.sources) sources.push_back({s.store, s.push, s.push_local, s.publish_sources});
+    }
+    p.cache->set_source_stores(std::move(sources), push_user(ctx));
+}
+
+// The uploads of input archives under way waited for (cache.md 12.5), and what they did told.
+void finish_source_uploads(project& p, command_context& ctx)
+{
+    if (!p.cache) return;
+    upload_report const report = p.cache->finish_uploads();
+    for (std::string const& line : report.pushed) ctx.err << line << "\n";
+    for (std::string const& w : report.warnings) warn(ctx, w);
+}
+
 
 // otok cache status and otok cache push (cache.md 12.3): where each slice of the project's graphs would come from, and the
 // entries of the local cache uploaded. False after an error.
@@ -1204,7 +1249,7 @@ bool cache_command(parsed_command const& cmd, project& p, lock_file const& lock,
         diags.error({}, "--store is an option of 'otok cache push'");
         return false;
     }
-    std::vector<build_cache_use> stores = open_build_caches(cmd, p.config, ctx, named);
+    std::vector<build_cache_use> stores = named.empty() ? project_stores(cmd, p, ctx) : open_build_caches(cmd, p.config, ctx, named);
     build_settings settings;
     settings.toolchains = std::move(toolchains);
     set_system(settings, ctx);
@@ -1309,6 +1354,34 @@ bool cache_command(parsed_command const& cmd, project& p, lock_file const& lock,
     }
     ctx.out << "pushed: " << pushed << ", in the stores already: " << present << ", not pushed: " << left
             << " (not in the local cache, made by an earlier otok, dev, or of a path of this machine without 'push-local')\n";
+
+    // the input archives the local cache holds, to the stores that take them (cache.md 12.5)
+    std::vector<source_store> to;
+    for (build_cache_use const& s : stores) {
+        if (s.push && s.sources) to.push_back({s.store, s.push, s.push_local});
+    }
+    std::vector<cache_download> archives;
+    std::vector<std::pair<std::string, std::string>> commits;
+    for (std::size_t i = 0; i < planned.requests.size(); ++i) {
+        input_request const& r = planned.requests[i];
+        if (!libraries.empty() && !libraries.contains(r.library)) continue;
+        if (r.location.type == locked_location::kind::archive) archives.push_back({r.location.url, r.location.sha256, r.location.mirrors, r.library});
+        else if (r.location.type == locked_location::kind::git) commits.emplace_back(r.location.git, r.location.commit);
+    }
+    std::vector<result<std::string>> outcomes = p.cache->push_downloads(archives, to);
+    if (p.git && !commits.empty()) {
+        for (auto& o : p.cache->push_commits(commits, *p.git, to)) outcomes.push_back(std::move(o));
+    }
+    std::size_t inputs_pushed = 0;
+    for (auto const& outcome : outcomes) {
+        if (!outcome) {
+            diags.error({}, outcome.error().message);
+        } else if (!outcome->empty()) {
+            ctx.out << *outcome << "\n";
+            ++inputs_pushed;
+        }
+    }
+    if (!to.empty()) ctx.out << "inputs pushed: " << inputs_pushed << "\n";
     return !diags.has_errors();
 }
 
@@ -1364,7 +1437,7 @@ bool build_project(parsed_command const& cmd, project& p, lock_file const& lock,
     if (auto home = ctx.env("HOME"); home && !home->empty()) settings.denied_reads.push_back(path_from_utf8(*home));
     settings.launcher = ctx.launcher;
     // the stores of the shared build cache (cache.md 12), and the inputs of the slices built here alone (cache.md 12.2)
-    settings.stores = open_build_caches(cmd, p.config, ctx);
+    settings.stores = project_stores(cmd, p, ctx);
     settings.built_here = ctx.built_here;
     settings.pushed_by = push_user(ctx);
     if (!planned.fetched) settings.fetch = [&](std::set<std::string> const& only, std::map<std::string, package_inputs>& into) -> result<void> {
@@ -1681,6 +1754,7 @@ int run_install_pipeline(parsed_command const& cmd, command_context& ctx, bool u
     bool const ok = inputs_ok && (everything
         || (!none_built() && action != cache_action::none && cache_command(cmd, *p, *fresh, std::move(*planned), targets, std::move(*toolchains), skipped, action, ctx, diags))
         || (!none_built() && action == cache_action::none && build_project(cmd, *p, *fresh, std::move(*planned), targets, std::move(*toolchains), skipped, ctx, diags)));
+    finish_source_uploads(*p, ctx);
     report(diags, ctx);
     collect_garbage_if_due(*p, ctx);
     return ok ? 0 : 1;
@@ -3981,6 +4055,7 @@ int run_publish(parsed_command const& cmd, command_context& ctx)
                 sub.unpublished = unpublished;
                 sub.build_caches = &stores;
                 sub.built_here = built_here;
+                sub.sources_from_build_cache = cmd.flag("sources-from-build-cache");
                 sub.tool_roots = b.tool;
                 sub.git_env = git_env;
                 sub.display = &err_lines;
@@ -4447,7 +4522,7 @@ std::span<command_spec const> command_specs()
         {"update", "[LIBRARY...]", "Move every library (or the named ones) to the newest allowed version, then as install",
             {build_profile_option, offline_option, allow_advisory_option, verbose_option, keep_build_dirs_option, no_sandbox_option, no_virtual_paths_option, progress_option, jobs_option, no_dev_option, drop_option, no_build_option, no_build_cache_option, stream_format_option}, 0, any_number},
         {"fetch", "", "Resolve and write otok.lock as install does, then fetch the inputs of every package in it (all profiles); build nothing",
-            {locked_option, offline_option, frozen_option, allow_advisory_option, no_dev_option, stream_format_option}, 0, 0},
+            {locked_option, offline_option, frozen_option, allow_advisory_option, no_dev_option, no_build_cache_option, stream_format_option}, 0, 0},
         {"tree", "", "Print the resolved graph with versions, recipes, platforms and changed options", {profile_option, offline_option, no_dev_option}, 0, 0},
         {"why", "LIBRARY", "Show who requires a library and who asked for each of its option values", {profile_option, offline_option, format_option}, 1, 1},
         {"audit", "", "Check otok.lock against the advisories of the index, [policy] and deprecated recipes (exit 1 on a withdrawn or security advisory or a refused license)", {offline_option, format_option}, 0, 0},
@@ -4472,6 +4547,7 @@ std::span<command_spec const> command_specs()
                 {"no-push", 0, "", "With a checkout of the index: commit the entry, but do not push"},
                 verbose_option,
                 keep_build_dirs_option, no_sandbox_option, no_virtual_paths_option, progress_option, jobs_option, no_build_cache_option,
+                {"sources-from-build-cache", 0, "", "Take the sources of the recipes published from the stores of the build cache too, not only from their locations"},
                 stream_format_option}, 0, any_number},
         {"bump", "DIR VERSION", "Move the recipe in DIR to another upstream version: [recipe] version, revision 1, and the inputs that follow the version, fetched anew",
             {{"into", 0, "NEWDIR", "Copy DIR to NEWDIR (a new directory: a new line of the library) and bump the copy"}, format_option}, 2, 2},

@@ -266,6 +266,84 @@ bool written(long status)
 
 }
 
+// cas/<sha256> of the store `s` from `file`, when it has none: true when this upload added it (cache.md 12.3, 12.5).
+result<bool> shared_store::put_cas(std::string const& sha256, fs::path const& file, std::string const& content_type) const
+{
+    state const& s = *state_;
+    if (s.directory.empty()) {
+        if (s.unreachable) return fail(s.where() + " is not asked again in this command");
+        auto stored = s.call("HEAD", "cas/" + sha256);
+        if (!stored) return s.broken(stored.error().message);
+        if (stored->status == 200) return false;
+        auto put = s.call("PUT", "cas/" + sha256, {"If-None-Match: *", "Content-Type: " + content_type}, file);
+        if (!put) return s.broken(put.error().message);
+        if (put->status == 412) return false;
+        if (!written(put->status)) return s.broken("PUT cas/" + sha256 + ": " + http_status_text(put->status));
+        return true;
+    }
+    fs::path const& base = s.directory;
+    std::error_code ec;
+    for (char const* dir : {"cas", "tmp"}) {
+        fs::create_directories(long_path(base / dir), ec);
+        if (ec) return fail(s.where() + ": cannot create " + dir + "/: " + ec.message());
+    }
+    fs::path const stored = base / "cas" / sha256;
+    if (fs::exists(long_path(stored), ec)) return false;
+    fs::path const temporary = base / "tmp" / temporary_name();
+    fs::copy_file(long_path(file), long_path(temporary), ec);
+    if (ec) {
+        fs::remove(long_path(temporary), ec);
+        return fail(s.where() + ": cannot write cas/" + sha256 + ": " + ec.message());
+    }
+    // the modes of every file of the store, whatever the copied one had (git's packs are read only)
+    fs::permissions(long_path(temporary), fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read | fs::perms::others_read, ec);
+    auto moved = move_file_if_absent(temporary, stored);
+    if (!moved || !*moved) fs::remove(long_path(temporary), ec);
+    if (!moved) return fail(s.where() + ": " + moved.error().message);
+    return *moved;
+}
+
+result<bool> shared_store::fetch_file(std::string const& sha256, fs::path const& file) const
+{
+    state const& s = *state_;
+    std::error_code ec;
+    fs::remove(long_path(file), ec);
+    if (s.directory.empty()) {
+        if (s.unreachable) return false;
+        auto reply = s.call("GET", "cas/" + sha256, {}, {}, file);
+        if (reply && reply->status == 404) {
+            fs::remove(long_path(file), ec);
+            return false;
+        }
+        if (!reply || reply->status != 200) {
+            fs::remove(long_path(file), ec);
+            return s.broken(!reply ? reply.error().message : "GET cas/" + sha256 + ": " + http_status_text(reply->status));
+        }
+    } else {
+        fs::path const stored = s.directory / "cas" / sha256;
+        if (!fs::exists(long_path(stored), ec)) return false;
+        fs::copy_file(long_path(stored), long_path(file), ec);
+        if (ec) {
+            fs::remove(long_path(file), ec);
+            return fail(s.where() + ": cannot copy cas/" + sha256 + ": " + ec.message());
+        }
+        // its last use, by which the store may be pruned (cache.md 12.1)
+        auto const time = fs::last_write_time(long_path(stored), ec);
+        if (!ec && fs::file_time_type::clock::now() - time > std::chrono::hours{24}) fs::last_write_time(long_path(stored), fs::file_time_type::clock::now(), ec);
+    }
+    auto hash = sha256_file(file);
+    if (!hash || *hash != sha256) {
+        fs::remove(long_path(file), ec);
+        return fail(s.where() + ": cas/" + sha256 + " does not have that SHA-256");
+    }
+    return true;
+}
+
+result<bool> shared_store::put_file(std::string const& sha256, fs::path const& file) const
+{
+    return put_cas(sha256, file, "application/octet-stream");
+}
+
 result<push_outcome> shared_store::push(std::string const& key, fs::path const& archive, entry_descriptor const& d) const
 {
     state const& s = *state_;
@@ -286,13 +364,7 @@ result<push_outcome> shared_store::push(std::string const& key, fs::path const& 
         }
         if (there->status != 404) return s.broken("GET ac/" + key + ": " + http_status_text(there->status));
         // the archive first, so that a reader never finds a descriptor naming nothing; not sent again when it is there
-        auto stored = s.call("HEAD", "cas/" + d.archive);
-        if (!stored) return s.broken(stored.error().message);
-        if (stored->status != 200) {
-            auto put = s.call("PUT", "cas/" + d.archive, {"If-None-Match: *", "Content-Type: application/zstd"}, archive);
-            if (!put) return s.broken(put.error().message);
-            if (!written(put->status) && put->status != 412) return s.broken("PUT cas/" + d.archive + ": " + http_status_text(put->status));
-        }
+        if (auto stored = put_cas(d.archive, archive, "application/zstd"); !stored) return std::unexpected{stored.error()};
         fs::path const text_file = archive.parent_path() / (archive.filename().string() + ".ac");
         if (auto ok = write_file_atomic(text_file, descriptor_text(d)); !ok) return std::unexpected{ok.error()};
         auto put = s.call("PUT", "ac/" + key, {"If-None-Match: *", "Content-Type: application/toml"}, text_file);
@@ -312,22 +384,9 @@ result<push_outcome> shared_store::push(std::string const& key, fs::path const& 
 
     fs::path const& base = s.directory;
     std::error_code ec;
-    for (char const* dir : {"ac", "cas", "tmp"}) {
-        fs::create_directories(long_path(base / dir), ec);
-        if (ec) return fail(s.where() + ": cannot create " + dir + "/: " + ec.message());
-    }
-    fs::path const stored = base / "cas" / d.archive;
-    if (!fs::exists(long_path(stored), ec)) {
-        fs::path const temporary = base / "tmp" / temporary_name();
-        fs::copy_file(long_path(archive), long_path(temporary), ec);
-        if (ec) {
-            fs::remove(long_path(temporary), ec);
-            return fail(s.where() + ": cannot write cas/" + d.archive + ": " + ec.message());
-        }
-        auto moved = move_file_if_absent(temporary, stored);
-        if (!moved || !*moved) fs::remove(long_path(temporary), ec);
-        if (!moved) return fail(s.where() + ": " + moved.error().message);
-    }
+    if (auto stored = put_cas(d.archive, archive, "application/zstd"); !stored) return std::unexpected{stored.error()};
+    fs::create_directories(long_path(base / "ac"), ec);
+    if (ec) return fail(s.where() + ": cannot create ac/: " + ec.message());
     fs::path const descriptor = base / "ac" / key;
     fs::path const temporary = base / "tmp" / temporary_name();
     if (auto ok = write_file_atomic(temporary, descriptor_text(d)); !ok) return fail(s.where() + ": " + ok.error().message);

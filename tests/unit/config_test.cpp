@@ -286,7 +286,7 @@ TEST(config, build_cache_stores)
 {
     diagnostics d;
     auto c = parse_config("[[build-cache]]\nurl = \"https://cache.example.com/team\"\ntoken-file = \"~/.config/example/token\"\n"
-        "[[build-cache]]\nurl = \"file:///mnt/builds/otok\"\npush = true\npush-local = true\n", "config.toml", d);
+        "[[build-cache]]\nurl = \"file:///mnt/builds/otok\"\npush = true\npush-local = true\nsources = false\npublish-sources = true\n", "config.toml", d);
     ASSERT_TRUE(c.has_value()) << messages(d);
     ASSERT_TRUE(c->build_caches.has_value());
     ASSERT_EQ(c->build_caches->size(), 2u);
@@ -295,6 +295,10 @@ TEST(config, build_cache_stores)
     EXPECT_EQ((*c->build_caches)[0].token_file, "~/.config/example/token");
     EXPECT_TRUE((*c->build_caches)[1].push);
     EXPECT_TRUE((*c->build_caches)[1].push_local);
+    EXPECT_TRUE((*c->build_caches)[0].sources);
+    EXPECT_FALSE((*c->build_caches)[1].sources);
+    EXPECT_FALSE((*c->build_caches)[0].publish_sources);
+    EXPECT_TRUE((*c->build_caches)[1].publish_sources);
 
     c->cache_dir = "/c";
 #ifdef _WIN32
@@ -395,6 +399,22 @@ TEST(config, build_cache_environment_variables)
     EXPECT_EQ(c->build_caches[0].token, "secret");
     EXPECT_EQ(c->build_caches[1].url, "file:///b");
     EXPECT_TRUE(c->build_caches[1].push);
+    EXPECT_FALSE(c->build_caches[1].publish_sources);
+
+    // OTOK_BUILD_CACHE_PUBLISH_SOURCES: publish-sources of the stores of the variables, not of the file's
+    c = resolve_config(file, fake({{"OTOK_BUILD_CACHE", "https://a"}, {"OTOK_BUILD_CACHE_PUBLISH_SOURCES", "1"}}), d);
+    ASSERT_TRUE(c.has_value()) << messages(d);
+    ASSERT_EQ(c->build_caches.size(), 1u);
+    EXPECT_TRUE(c->build_caches[0].publish_sources);
+    c = resolve_config(file, fake({{"OTOK_BUILD_CACHE_PUSH", "https://ci"}, {"OTOK_BUILD_CACHE_PUBLISH_SOURCES", "yes"}}), d);
+    ASSERT_TRUE(c.has_value()) << messages(d);
+    ASSERT_EQ(c->build_caches.size(), 2u);
+    EXPECT_FALSE(c->build_caches[0].publish_sources);
+    EXPECT_TRUE(c->build_caches[1].publish_sources);
+    diagnostics f;
+    EXPECT_FALSE(resolve_config(file, fake({{"OTOK_BUILD_CACHE_PUBLISH_SOURCES", "maybe"}}), f).has_value());
+    EXPECT_NE(messages(f).find("OTOK_BUILD_CACHE_PUBLISH_SOURCES must be 1, 0, true, false, yes or no, not 'maybe'"), std::string::npos)
+        << messages(f);
 
     // a store to push to besides the file's; an empty OTOK_BUILD_CACHE is none
     c = resolve_config(file, fake({{"OTOK_BUILD_CACHE_PUSH", "https://ci"}}), d);

@@ -19,7 +19,7 @@ std::vector<result<std::filesystem::path>> fetch_inputs(cache_store& cache, std:
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         locked_location const& l = inputs[i].location;
         if (l.type == locked_location::kind::archive) {
-            downloads.push_back({l.url, l.sha256, l.mirrors, inputs[i].library});
+            downloads.push_back({l.url, l.sha256, l.mirrors, inputs[i].library, inputs[i].from_stores});
             downloaded.push_back(i);
         } else if (l.type != locked_location::kind::git) {
             failed(i, "not an input to fetch");
@@ -44,7 +44,7 @@ std::vector<result<std::filesystem::path>> fetch_inputs(cache_store& cache, std:
         if (l.type != locked_location::kind::git) continue;
         if (!git) {
             failed(i, "otok needs git to fetch " + l.git + ", and git is not in PATH");
-        } else if (auto tree = cache.git_tree(l.git, l.commit, l.tag, l.submodules, *git, inputs[i].library); !tree) {
+        } else if (auto tree = cache.git_tree(l.git, l.commit, l.tag, l.submodules, *git, inputs[i].library, inputs[i].from_stores); !tree) {
             failed(i, tree.error().message);
         } else {
             results[i] = std::move(*tree);

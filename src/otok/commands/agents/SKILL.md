@@ -144,10 +144,10 @@ options, linkage and products.
 
 ## A shared build cache
 
-A team may share built slices through stores of its own: a directory (`file:///mnt/share/otok`) or an HTTP server
-answering `GET` and `PUT` of files (nginx with WebDAV, bazel-remote, a generic Artifactory repository). There is no
-public store. Stores belong to the machine, never to the project: do not put a store's URL or token into `otok.toml`,
-`otok.dev.toml` or any file of the repository.
+A team may share built slices, and the sources they are built from (archives and git commits), through stores of its
+own: a directory (`file:///mnt/share/otok`) or an HTTP server answering `GET` and `PUT` of files (nginx with WebDAV,
+bazel-remote, a generic Artifactory repository). There is no public store. Stores belong to the machine, never to the
+project: do not put a store's URL or token into `otok.toml`, `otok.dev.toml` or any file of the repository.
 
 - On a machine, in `config.toml` (`~/.config/otok/config.toml`, Windows `%APPDATA%\otok\config.toml`), at its end:
 
@@ -157,6 +157,8 @@ public store. Stores belong to the machine, never to the project: do not put a s
   token-file = "~/.config/team/otok-cache-token"   # a bearer token; ~/ is the home directory
   push = true            # upload what this machine builds; give it the store's write token
   # push-local = true    # also libraries of `path` sources and recipes of this machine
+  # sources = false      # built slices alone, no sources
+  # publish-sources = true  # otok publish takes the sources of the recipes it publishes from it too
   ```
 
   Several tables are asked in their order. A relative `token-file` is relative to the directory of `config.toml`.
@@ -164,7 +166,8 @@ public store. Stores belong to the machine, never to the project: do not put a s
   pushed to), `OTOK_BUILD_CACHE_TOKEN` (from a secret of the CI).
 - Never print a token, never write one into a command line or a log: give it as a file or a secret.
 - `otok cache status` shows where each slice would come from (the local cache, a store, a build); `otok cache push
-  [LIBRARY...] [--store URL]` uploads what the local cache holds; `--no-build-cache` turns the stores off for one run.
+  [LIBRARY...] [--store URL]` uploads what the local cache holds (slices and sources); `--no-build-cache` turns the stores off for
+  one run.
 - A store that cannot be reached is a warning and the libraries are built; a slice is found only when its toolchain is
   the same, so machines sharing a store pin Xcode, Visual Studio, the NDK and the compilers. Dev builds are never
   pushed; `otok publish` takes dependencies from the stores, never the recipes it publishes.

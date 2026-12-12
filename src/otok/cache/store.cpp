@@ -13,6 +13,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <thread>
 
 #include "otok/core/executor.hpp"
 #include "otok/core/file_lock.hpp"
@@ -214,6 +215,120 @@ result<held_entry> hold_entry(std::shared_ptr<held_locks> const& registry, fs::p
 
 }
 
+namespace {
+
+// The key of a git commit in the stores (cache.md 12.5): ac/<the SHA-256 of "git-commit:<commit>">.
+std::string commit_key(std::string const& commit)
+{
+    return sha256_hex("git-commit:" + commit);
+}
+
+// The one pack in the objects of the bare repository `repo`.
+result<fs::path> only_pack(fs::path const& repo)
+{
+    std::vector<fs::path> packs;
+    std::error_code ec;
+    for (fs::directory_entry const& e : fs::directory_iterator{repo / "objects" / "pack", ec}) {
+        if (e.path().extension() == ".pack") packs.push_back(e.path());
+    }
+    if (packs.size() != 1) return fail("the fetch of the commit gave " + std::to_string(packs.size()) + " packs, not one");
+    return packs.front();
+}
+
+// The pack of `commit` alone (its tree, no history) of the repository `repo`, which names it refs/otok/<commit>: fetched with
+// depth 1 into a new bare repository `work`, whose pack it is (cache.md 12.5). `work` is the caller's to remove.
+result<fs::path> make_commit_pack(git_tool const& git, fs::path const& repo, std::string const& commit, fs::path const& work, fs::path const& log)
+{
+    std::error_code ec;
+    fs::remove_all(long_path(work), ec);
+    fs::path const cwd = work.parent_path();
+    if (auto ok = run_git(git, {"init", "--bare", "-q", path_to_utf8(work)}, cwd, log); !ok) return std::unexpected{ok.error()};
+    // a pack kept as it came, however few its objects
+    if (auto ok = run_git(git, {"--git-dir=" + path_to_utf8(work), "-c", "fetch.unpackLimit=1", "fetch", "-q", "--depth", "1", "--no-tags",
+            path_to_utf8(repo), "+refs/otok/" + commit + ":refs/otok/" + commit}, cwd, log);
+        !ok) {
+        return std::unexpected{ok.error()};
+    }
+    return only_pack(work);
+}
+
+// The commit `commit` of the pack `pack` into the repository `repo` (cache.md 12.5): the pack indexed in a new bare repository
+// `work`, which checks every object's hash, then the commit fetched from there with depth 1, which takes its objects alone.
+result<void> take_commit_pack(git_tool const& git, fs::path const& pack, fs::path const& repo, std::string const& commit, fs::path const& work,
+    fs::path const& log)
+{
+    std::error_code ec;
+    fs::remove_all(long_path(work), ec);
+    fs::path const cwd = work.parent_path();
+    std::string const git_dir = "--git-dir=" + path_to_utf8(work);
+    if (auto ok = run_git(git, {"init", "--bare", "-q", path_to_utf8(work)}, cwd, log); !ok) return std::unexpected{ok.error()};
+    fs::path const stored = work / "objects" / "pack" / "pack-store.pack";
+    fs::copy_file(long_path(pack), long_path(stored), ec);
+    if (ec) return fail("cannot copy the pack: " + ec.message());
+    if (auto ok = run_git(git, {git_dir, "index-pack", path_to_utf8(stored)}, cwd, log); !ok) return fail("the pack is damaged: " + ok.error().message);
+    // its parents are not there: a shallow repository, as after a fetch with depth 1
+    if (auto ok = write_file_atomic(work / "shallow", commit + "\n"); !ok) return ok;
+    if (!run_git(git, {git_dir, "cat-file", "-e", commit + "^{commit}"}, cwd, log)) return fail("the pack does not hold the commit " + commit);
+    if (auto ok = run_git(git, {git_dir, "update-ref", "refs/otok/commit", commit}, cwd, log); !ok) return std::unexpected{ok.error()};
+    if (auto ok = run_git(git, {"--git-dir=" + path_to_utf8(repo), "fetch", "-q", "--depth", "1", "--no-tags", path_to_utf8(work),
+            "+refs/otok/commit:refs/otok/" + commit}, cwd, log);
+        !ok) {
+        return std::unexpected{ok.error()};
+    }
+    return {};
+}
+
+// Uploads the pack of `commit` of `repo` to each of `to` that has none (cache.md 12.5): per store a line telling of it when this
+// upload added it, nothing when one was there, or an error.
+std::vector<result<std::string>> push_commit_pack(git_tool const& git, fs::path const& repo, std::string const& url, std::string const& commit,
+    fs::path const& tmp, std::string const& pushed_by, std::vector<shared_store const*> const& to)
+{
+    std::vector<result<std::string>> out;
+    std::string const key = commit_key(commit);
+    std::string const what = url + " (" + commit + ")";
+    fs::path const work = tmp / ("push-git-" + commit.substr(0, 16));
+    fs::path const log = tmp / ("push-git-" + commit.substr(0, 16) + ".log");
+    std::optional<fs::path> pack;
+    std::optional<entry_descriptor> d;
+    for (shared_store const* s : to) {
+        // a pack there already: nothing made (packs of one commit may differ in their bytes; any of them is right)
+        auto there = s->lookup(key);
+        if (!there) {
+            out.push_back(fail("cannot push " + what + ": " + there.error().message));
+            continue;
+        }
+        if (*there) {
+            out.push_back(std::string{});
+            continue;
+        }
+        if (!pack) {
+            auto made = make_commit_pack(git, repo, commit, work, log);
+            if (!made) {
+                out.push_back(fail("cannot push " + what + ": " + made.error().message));
+                break;
+            }
+            auto hash = sha256_file(*made);
+            std::error_code ec;
+            std::uintmax_t const size = fs::file_size(long_path(*made), ec);
+            if (!hash || ec) {
+                out.push_back(fail("cannot push " + what + ": cannot read its pack"));
+                break;
+            }
+            pack = *made;
+            d = describe_push(archive_written{*hash, size}, pushed_by);
+        }
+        auto pushed = s->push(key, *pack, *d);
+        if (!pushed) out.push_back(fail("cannot push " + what + ": " + pushed.error().message));
+        else out.push_back(pushed->added ? "pushed " + what + " to '" + s->url() + "'" : std::string{});
+    }
+    std::error_code ec;
+    fs::remove_all(long_path(work), ec);
+    fs::remove(long_path(log), ec);
+    return out;
+}
+
+}
+
 struct cache_store::state
 {
     fs::path root;
@@ -252,8 +367,71 @@ struct cache_store::state
         if (notices.fetching) notices.fetching(what);
     }
 
+    void warn(std::string const& what) const
+    {
+        if (notices.warning) notices.warning(what);
+    }
+
+    // the stores of the build cache holding input archives (cache.md 12.5), and the uploads to them under way
+    std::vector<source_store> source_stores;
+    std::mutex uploads_mutex;
+    std::vector<std::thread> uploads;
+    upload_report uploaded;
+
+    // Uploads downloads/sha256/<sha256>, the download of `url`, to the stores that take it, in a thread of its own.
+    void upload(std::string const& sha256, std::string const& url, fs::path const& file)
+    {
+        std::vector<shared_store const*> to;
+        for (source_store const& s : source_stores) {
+            if (s.push && (!url.starts_with("file:") || s.push_local)) to.push_back(&s.store);
+        }
+        if (to.empty()) return;
+        std::lock_guard lock{uploads_mutex};
+        uploads.emplace_back([this, sha256, url, file, to] {
+            for (shared_store const* s : to) {
+                auto added = s->put_file(sha256, file);
+                std::lock_guard done{uploads_mutex};
+                if (!added) uploaded.warnings.push_back("cannot push " + url + ": " + added.error().message);
+                else if (*added) uploaded.pushed.push_back("pushed " + url + " to '" + s->url() + "'");
+            }
+        });
+    }
+
+    std::string pushed_by;  // the user named in the descriptors of the packs pushed (cache.md 12.1)
+
+    // Uploads the pack of `commit` of the repository `repo`, fetched from `url` (refs/otok/<commit> naming it), to the stores
+    // that take it, in a thread of its own (cache.md 12.5).
+    void upload_commit(std::string const& url, std::string const& commit, fs::path const& repo, git_tool const& git)
+    {
+        std::vector<shared_store const*> to;
+        for (source_store const& s : source_stores) {
+            if (s.push && (!is_local_git_url(url) || s.push_local)) to.push_back(&s.store);
+        }
+        if (to.empty()) return;
+        std::lock_guard lock{uploads_mutex};
+        uploads.emplace_back([this, url, commit, repo, git, to] {
+            auto lines = push_commit_pack(git, repo, url, commit, tmp, pushed_by, to);
+            std::lock_guard done{uploads_mutex};
+            for (auto& line : lines) {
+                if (!line) uploaded.warnings.push_back(line.error().message);
+                else if (!line->empty()) uploaded.pushed.push_back(std::move(*line));
+            }
+        });
+    }
+
+    void join_uploads()
+    {
+        std::vector<std::thread> running;
+        {
+            std::lock_guard lock{uploads_mutex};
+            running.swap(uploads);
+        }
+        for (std::thread& t : running) t.join();
+    }
+
     ~state()
     {
+        join_uploads();
         std::error_code ec;
         if (!tmp.empty()) fs::remove_all(long_path(tmp), ec);
         if (tmp_lock) {
@@ -379,6 +557,65 @@ void cache_store::set_mirrors(fetch_locations mirrors)
     state_->mirrors = std::move(mirrors);
 }
 
+void cache_store::set_source_stores(std::vector<source_store> stores, std::string pushed_by)
+{
+    state_->source_stores = std::move(stores);
+    state_->pushed_by = std::move(pushed_by);
+}
+
+std::vector<result<std::string>> cache_store::push_commits(std::span<std::pair<std::string, std::string> const> commits, git_tool const& git,
+    std::span<source_store const> to) const
+{
+    std::vector<result<std::string>> out;
+    std::set<std::string> done;
+    for (auto const& [url, commit] : commits) {
+        if (!done.insert(commit).second) continue;
+        fs::path const repo = state_->root / "git" / git_url_key(url);
+        fs::path const log = state_->tmp / "push-git.log";
+        if (!run_git(git, {"--git-dir=" + path_to_utf8(repo), "cat-file", "-e", commit + "^{commit}"}, state_->tmp, log)) continue;
+        std::vector<shared_store const*> stores;
+        for (source_store const& s : to) {
+            if (s.push && (!is_local_git_url(url) || s.push_local)) stores.push_back(&s.store);
+        }
+        if (stores.empty()) continue;
+        // the ref the pack is fetched by; the repository only gains it
+        if (auto ok = run_git(git, {"--git-dir=" + path_to_utf8(repo), "update-ref", "refs/otok/" + commit, commit}, state_->tmp, log); !ok) {
+            out.push_back(fail("cannot push " + url + " (" + commit + "): " + ok.error().message));
+            continue;
+        }
+        for (auto& line : push_commit_pack(git, repo, url, commit, state_->tmp, state_->pushed_by, stores)) out.push_back(std::move(line));
+    }
+    return out;
+}
+
+upload_report cache_store::finish_uploads()
+{
+    state_->join_uploads();
+    std::lock_guard lock{state_->uploads_mutex};
+    upload_report out = std::move(state_->uploaded);
+    state_->uploaded = {};
+    return out;
+}
+
+std::vector<result<std::string>> cache_store::push_downloads(std::span<cache_download const> downloads, std::span<source_store const> to) const
+{
+    std::vector<result<std::string>> out;
+    std::set<std::string> done;
+    std::error_code ec;
+    for (cache_download const& d : downloads) {
+        if (!done.insert(d.sha256).second) continue;
+        fs::path const path = download_path(d.sha256);
+        if (!fs::exists(path, ec)) continue;
+        for (source_store const& s : to) {
+            if (!s.push || (d.url.starts_with("file:") && !s.push_local)) continue;
+            auto added = s.store.put_file(d.sha256, path);
+            if (!added) out.push_back(fail("cannot push " + d.url + ": " + added.error().message));
+            else out.push_back(*added ? "pushed " + d.url + " to '" + s.store.url() + "'" : std::string{});
+        }
+    }
+    return out;
+}
+
 fs::path cache_store::download_path(std::string const& sha256) const
 {
     return state_->root / "downloads" / "sha256" / sha256;
@@ -485,11 +722,17 @@ std::vector<result<fs::path>> cache_store::fetch(std::span<cache_download const>
     }
     if (!missing.empty()) fs::create_directories(state_->root / "downloads" / "sha256", ec);
 
-    // a missing file being downloaded: its locations (cache.md 3.1), the next to try, what went wrong
+    // a location of a missing file: a URL, or a store of the build cache (cache.md 3.1, 12.5)
+    struct location
+    {
+        std::string url;
+        shared_store const* store = nullptr;
+    };
+    // a missing file being downloaded: its locations, the next to try, what went wrong
     struct pending
     {
         std::string sha256;
-        std::vector<std::string> locations;
+        std::vector<location> locations;
         std::size_t next = 0;
         std::vector<std::string> errors{};
     };
@@ -504,7 +747,16 @@ std::vector<result<fs::path>> cache_store::fetch(std::span<cache_download const>
             for (std::size_t i : indices) results[i] = fail(d.url + " is not in the cache (--offline)");
             continue;
         }
-        std::vector<std::string> locations = archive_locations(sha256, d.url, d.mirrors, state_->mirrors, d.library);
+        // the stores between the machine's mirrors and the recipe's own locations; for an input of a recipe otok publish
+        // publishes, unless every request of the file allows them, only those with `publish-sources`
+        archive_location_levels levels = archive_locations_by_level(sha256, d.url, d.mirrors, state_->mirrors, d.library);
+        bool const from_stores = std::ranges::all_of(indices, [&](std::size_t i) { return downloads[i].from_stores; });
+        std::vector<location> locations;
+        for (std::string& u : levels.mirrored) locations.push_back({std::move(u)});
+        for (source_store const& s : state_->source_stores) {
+            if (from_stores || s.publish) locations.push_back({{}, &s.store});
+        }
+        for (std::string& u : levels.own) locations.push_back({std::move(u)});
         if (locations.empty()) {
             for (std::size_t i : indices) results[i] = fail("no asset-mirror or url-rewrite covers " + d.url + ", and mirrors-only is set");
             continue;
@@ -526,42 +778,78 @@ std::vector<result<fs::path>> cache_store::fetch(std::span<cache_download const>
     for (;;) {
         std::vector<download_request> requests;
         std::vector<pending*> requested;
+        std::vector<pending*> asked;  // of stores, each in a thread of its own beside the downloads
         for (pending& f : files) {
             if (f.next >= f.locations.size()) continue;
-            std::string const& location = f.locations[f.next++];
-            state_->fetching("downloading " + location);
-            requests.push_back({location, state_->tmp / f.sha256, f.sha256});
+            location const& l = f.locations[f.next++];
+            if (l.store) {
+                asked.push_back(&f);
+                continue;
+            }
+            state_->fetching("downloading " + l.url);
+            requests.push_back({l.url, state_->tmp / f.sha256, f.sha256});
             requested.push_back(&f);
         }
-        if (requests.empty()) break;
-        auto const fetched = download_all(requests, settings);
-        for (std::size_t k = 0; k < requests.size(); ++k) {
-            pending& f = *requested[k];
+        if (requests.empty() && asked.empty()) break;
+        std::vector<result<bool>> answers(asked.size());
+        std::vector<std::thread> asking;
+        for (std::size_t k = 0; k < asked.size(); ++k) {
+            pending const& f = *asked[k];
+            asking.emplace_back([&, k, store = f.locations[f.next - 1].store, file = state_->tmp / f.sha256, sha256 = f.sha256] {
+                answers[k] = store->fetch_file(sha256, file);
+            });
+        }
+        auto const fetched = requests.empty() ? std::vector<result<downloaded>>{} : download_all(requests, settings);
+        for (std::thread& t : asking) t.join();
+
+        // the file at `file` from the location just tried of `f`, or why not
+        auto const settle = [&](pending& f, result<void> got, fs::path const& file) {
             std::vector<std::size_t> const& indices = missing.at(f.sha256);
-            if (!fetched[k]) {
-                f.errors.push_back(fetched[k].error().message);
-                if (f.next < f.locations.size()) continue;
+            cache_download const& d = downloads[indices.front()];
+            if (!got) {
+                f.errors.push_back(got.error().message);
+                if (f.next < f.locations.size()) return;
                 std::string message = f.errors.front();
                 if (f.errors.size() > 1) {
-                    message = "no location of " + downloads[indices.front()].url + " gave the file:";
+                    message = "no location of " + d.url + " gave the file:";
                     for (std::string const& e : f.errors) {
                         message += "\n  ";
                         for (char const c : e) message += c == '\n' ? std::string{"\n    "} : std::string{c};
                     }
                 }
                 for (std::size_t i : indices) results[i] = fail(message);
-                continue;
+                return;
             }
+            bool const from_store = f.locations[f.next - 1].store != nullptr;
             f.next = f.locations.size();  // done
             fs::path const path = download_path(f.sha256);
-            rename_path(requests[k].file, path, ec);
+            rename_path(file, path, ec);
             if (ec) {
-                result<fs::path> const failure = fail("cannot move the download of " + requests[k].url + " into the cache: " + ec.message());
+                result<fs::path> const failure = fail("cannot move the download of " + d.url + " into the cache: " + ec.message());
                 for (std::size_t i : indices) results[i] = failure;
-                fs::remove(requests[k].file, ec);
-                continue;
+                fs::remove(file, ec);
+                return;
             }
             for (std::size_t i : indices) results[i] = path;
+            // checked against its hash: given to the stores that take inputs (cache.md 12.5)
+            if (!from_store) state_->upload(f.sha256, d.url, path);
+        };
+        for (std::size_t k = 0; k < requests.size(); ++k) {
+            settle(*requested[k], fetched[k] ? result<void>{} : result<void>{std::unexpected{fetched[k].error()}}, requests[k].file);
+        }
+        for (std::size_t k = 0; k < asked.size(); ++k) {
+            pending& f = *asked[k];
+            std::string const& store = f.locations[f.next - 1].store->url();
+            result<void> got;
+            if (!answers[k]) {
+                state_->warn(answers[k].error().message);
+                got = std::unexpected{answers[k].error()};
+            } else if (!*answers[k]) {
+                got = fail("the build cache '" + store + "' does not have it");
+            } else {
+                state_->fetching("taken " + downloads[missing.at(f.sha256).front()].url + " from the build cache '" + store + "'");
+            }
+            settle(f, std::move(got), state_->tmp / f.sha256);
         }
     }
     locks.clear();
@@ -738,7 +1026,7 @@ result<fs::path> cache_store::unpacked_archive(std::string const& sha256)
 }
 
 result<fs::path> cache_store::git_repository(std::string const& url, std::string const& commit, std::string const& tag,
-    git_tool const& git, std::string const& library)
+    git_tool const& git, std::string const& library, bool from_stores)
 {
     fs::path const repo = state_->root / "git" / git_url_key(url);
     fs::path const log = state_->tmp / "git.log";
@@ -794,12 +1082,59 @@ result<fs::path> cache_store::git_repository(std::string const& url, std::string
         }
         return {};
     };
-    std::vector<std::string> const locations = git_locations(url, state_->mirrors, library);
+    // the commit from a store of the build cache (cache.md 12.5): its pack, whose objects git checks; false when it has none
+    auto const take_from = [&](shared_store const& store) -> result<bool> {
+        auto found = store.lookup(commit_key(commit));
+        if (!found) return std::unexpected{found.error()};
+        if (!*found) return false;
+        fs::path const pack = state_->tmp / ("git-" + commit.substr(0, 16) + ".pack");
+        fs::path const work = state_->tmp / ("git-" + commit.substr(0, 16));
+        auto ok = store.download(**found, pack);
+        if (ok) ok = take_commit_pack(git, pack, repo, commit, work, log);
+        std::error_code removed;
+        fs::remove(long_path(pack), removed);
+        fs::remove_all(long_path(work), removed);
+        if (!ok) return fail("the build cache '" + store.url() + "': the pack of commit " + commit + " of " + url + ": " + ok.error().message);
+        if (!present()) return fail("the build cache '" + store.url() + "': its pack of " + url + " does not give commit " + commit);
+        state_->fetching("taken " + url + " (" + commit + ") from the build cache '" + store.url() + "'");
+        return true;
+    };
+    // the URLs rewritten, the stores, then the URL itself, as for archives (cache.md 3.1, 4)
+    struct location
+    {
+        std::string url;
+        shared_store const* store = nullptr;
+    };
+    git_location_levels levels = git_locations_by_level(url, state_->mirrors, library);
+    std::vector<location> locations;
+    for (std::string& u : levels.rewritten) locations.push_back({std::move(u)});
+    for (source_store const& s : state_->source_stores) {
+        if (from_stores || s.publish) locations.push_back({{}, &s.store});
+    }
+    if (!levels.own.empty()) locations.push_back({std::move(levels.own)});
     if (locations.empty()) return fail("no url-rewrite covers " + url + ", and mirrors-only is set");
     std::vector<std::string> errors;
-    for (std::string const& from : locations) {
-        auto ok = fetch_from(from);
-        if (ok) return repo;
+    for (location const& l : locations) {
+        if (l.store) {
+            auto taken = take_from(*l.store);
+            if (taken && *taken) return repo;
+            if (!taken) {
+                state_->warn(taken.error().message);
+                errors.push_back(taken.error().message);
+            } else {
+                errors.push_back("the build cache '" + l.store->url() + "' does not have it");
+            }
+            continue;
+        }
+        auto ok = fetch_from(l.url);
+        if (ok) {
+            // checked by its hash: given to the stores that take inputs, its ref naming it for the pack (cache.md 12.5)
+            if (std::ranges::any_of(state_->source_stores, &source_store::push)
+                && run_git(git, {git_dir, "update-ref", "refs/otok/" + commit, commit}, state_->tmp, log)) {
+                state_->upload_commit(url, commit, repo, git);
+            }
+            return repo;
+        }
         errors.push_back(ok.error().message);
     }
     if (errors.size() == 1) return fail(errors.front());
@@ -809,11 +1144,11 @@ result<fs::path> cache_store::git_repository(std::string const& url, std::string
 }
 
 result<fs::path> cache_store::git_tree(std::string const& url, std::string const& commit, std::string const& tag, bool submodules,
-    git_tool const& git, std::string const& library)
+    git_tool const& git, std::string const& library, bool from_stores)
 {
     std::string const name = "git-" + commit + (submodules ? "-submodules" : "");
     return ensure(state_->root / "sources" / name, "exporting " + commit + " of " + url, [&](fs::path const& staging) -> result<void> {
-        auto repo = git_repository(url, commit, tag, git, library);
+        auto repo = git_repository(url, commit, tag, git, library, from_stores);
         if (!repo) return std::unexpected{repo.error()};
         fs::path const log = state_->tmp / "git.log";
         std::string const git_dir = "--git-dir=" + path_to_utf8(*repo);
@@ -852,7 +1187,7 @@ result<fs::path> cache_store::git_tree(std::string const& url, std::string const
             if (!entry) return std::unexpected{entry.error()};
             if (!entry->starts_with("160000 commit ")) continue;  // listed in .gitmodules but not a submodule here
             std::string const sub_commit = entry->substr(14, 40);
-            auto subtree = git_tree(resolve_submodule_url(url, sub_url), sub_commit, {}, true, git, library);
+            auto subtree = git_tree(resolve_submodule_url(url, sub_url), sub_commit, {}, true, git, library, from_stores);
             if (!subtree) return fail("submodule '" + module + "': " + subtree.error().message);
             fs::path const target = staging / path_from_utf8(path);
             fs::remove_all(long_path(target), ec);
@@ -863,12 +1198,12 @@ result<fs::path> cache_store::git_tree(std::string const& url, std::string const
 }
 
 result<fs::path> cache_store::git_directory(std::string const& url, std::string const& commit, std::string const& tag,
-    std::string const& path, git_tool const& git, std::string const& library)
+    std::string const& path, git_tool const& git, std::string const& library, bool from_stores)
 {
-    if (path.empty()) return git_tree(url, commit, tag, false, git, library);
+    if (path.empty()) return git_tree(url, commit, tag, false, git, library, from_stores);
     std::string const name = "git-" + commit + "-" + sha256_hex(path).substr(0, 16);
     return ensure(state_->root / "sources" / name, "exporting '" + path + "' of " + commit + " of " + url, [&](fs::path const& staging) -> result<void> {
-        auto repo = git_repository(url, commit, tag, git, library);
+        auto repo = git_repository(url, commit, tag, git, library, from_stores);
         if (!repo) return std::unexpected{repo.error()};
         fs::path const log = state_->tmp / "git.log";
         fs::path const tar = state_->tmp / (name + ".tar");

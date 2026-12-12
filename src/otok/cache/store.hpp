@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "otok/cache/shared.hpp"
 #include "otok/core/error.hpp"
 #include "otok/core/file_lock.hpp"
 #include "otok/fetch/git.hpp"
@@ -31,6 +32,25 @@ struct cache_download
     std::string sha256;  // 64 lowercase hex digits
     std::vector<std::string> mirrors{};  // other URLs of the file, tried after `url` (recipe-toml.md 4)
     std::string library{};              // whose input it is, for mirrors-only of some libraries; may be empty
+    // false: taken only from the stores with `publish-sources` (cache.md 12.5): an input of a recipe otok publish
+    // publishes; still pushed to them when downloaded
+    bool from_stores = true;
+};
+
+// A store of the shared build cache holding input archives (cache.md 12.5, config.md 2.3).
+struct source_store
+{
+    shared_store store;
+    bool push = false;          // the archives downloaded from elsewhere are uploaded to it
+    bool push_local = false;    // also those whose `url` is a file of this machine
+    bool publish = false;       // asked also for the inputs of cache_download::from_stores false (`publish-sources`)
+};
+
+// What the uploads of input archives to the stores did (cache_store::finish_uploads): lines to show and warnings.
+struct upload_report
+{
+    std::vector<std::string> pushed;
+    std::vector<std::string> warnings;
 };
 
 // Messages about what the cache is doing; either may be empty.
@@ -40,6 +60,7 @@ struct cache_notices
     // docs/PLAN.md decision 145)
     std::function<void(std::string const& what)> waiting{};
     std::function<void(std::string const& what)> fetching{};  // before a download or a git fetch starts
+    std::function<void(std::string const& what)> warning{};   // a store of the build cache that failed (cache.md 12.5)
 };
 
 // Whose holding of an entry's lock cache_store::ensure waited for.
@@ -126,6 +147,22 @@ public:
     // cache.md 3.1 and 4 say.
     void set_mirrors(fetch_locations mirrors);
 
+    // The stores of the shared build cache asked for input archives and given those downloaded elsewhere (cache.md 12.5),
+    // in the order they are asked; `pushed_by` is the user the descriptors of the packs pushed name (cache.md 12.1).
+    void set_source_stores(std::vector<source_store> stores, std::string pushed_by = {});
+
+    // Waits for the uploads of input archives under way (cache.md 12.5) and tells what they did; garbage collection and the
+    // end of the command come after it. Destroying the store waits for them too, telling nothing.
+    upload_report finish_uploads();
+
+    // Uploads the files of `downloads` the cache holds to those of `to` with `push` now (otok cache push, cache.md 12.5): per
+    // store and file, a line telling of it when this upload added it, nothing when it was there, or an error.
+    std::vector<result<std::string>> push_downloads(std::span<cache_download const> downloads, std::span<source_store const> to) const;
+
+    // The same for git commits (cache.md 12.5): the pack of each commit of `commits` (repository URL, commit) the cache holds.
+    std::vector<result<std::string>> push_commits(std::span<std::pair<std::string, std::string> const> commits, git_tool const& git,
+        std::span<source_store const> to) const;
+
     std::filesystem::path download_path(std::string const& sha256) const;
 
     // Makes sure every file is in downloads/sha256/, downloading what is missing (several at once, the
@@ -144,14 +181,15 @@ public:
     // `url`, fetched into git/<url key>/ when missing, with the bytes of the git objects (no line-ending
     // conversion, filters or export attributes). `tag` (may be empty) is the tag of the commit, fetched
     // first; a tag pointing elsewhere is an error. With `submodules`, every submodule is checked out at
-    // its recorded commit, recursively. `library` names whose input it is (mirrors-only), may be empty.
+    // its recorded commit, recursively. `library` names whose input it is (mirrors-only), may be empty. Without
+    // `from_stores`, the commits are asked only of the stores with `publish-sources` (cache_download::from_stores).
     result<std::filesystem::path> git_tree(std::string const& url, std::string const& commit, std::string const& tag,
-        bool submodules, git_tool const& git, std::string const& library = {});
+        bool submodules, git_tool const& git, std::string const& library = {}, bool from_stores = true);
 
     // sources/git-<commit>-<path hash>/ (cache.md 5): the directory `path` of `commit` alone, at the root of
     // the entry, for recipe trees; the whole tree of git_tree when `path` is empty.
     result<std::filesystem::path> git_directory(std::string const& url, std::string const& commit, std::string const& tag,
-        std::string const& path, git_tool const& git, std::string const& library = {});
+        std::string const& path, git_tool const& git, std::string const& library = {}, bool from_stores = true);
 
     // The entry `entry` (a path in the cache), created if missing (cache.md 6): `make` builds it in a
     // staging path under tmp(), which is then renamed to `entry`. `description` names it in wait notices. `waited`, when
@@ -177,7 +215,7 @@ public:
 private:
     // git/<url key>/ containing `commit`.
     result<std::filesystem::path> git_repository(std::string const& url, std::string const& commit, std::string const& tag,
-        git_tool const& git, std::string const& library);
+        git_tool const& git, std::string const& library, bool from_stores);
 
     // open and try_open_exclusive; without `wait`, nothing when cache.lock is held in a conflicting mode.
     static result<std::optional<cache_store>> open_with(std::filesystem::path const& root, cache_notices notices, cache_access access,

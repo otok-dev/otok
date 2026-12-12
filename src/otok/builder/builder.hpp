@@ -126,6 +126,8 @@ struct build_cache_use
     shared_store store;
     bool push = false;
     bool push_local = false;
+    bool sources = true;    // also input archives (cache.md 12.5)
+    bool publish_sources = false;  // also those of the recipes otok publish publishes (cache.md 12.5)
 };
 
 // Where a slice of the build would come from (cache.md 12.2): for `otok cache status` and `otok cache push`.

@@ -1253,3 +1253,382 @@ TEST(shared_cache, http_store)
     // every request of the store tries a refused connection once more (http_call) before it gives up
     EXPECT_EQ(server.requests_without_retry(), 0);
 }
+
+// Input archives in a directory store (cache.md 12.5): cas/<sha256> of the file itself, written once, checked when read
+TEST(shared_cache, input_archives_in_a_directory_store)
+{
+    test::temp_dir dir, root;
+    dir.write("abc.txt", "abc");
+    auto store = shared_store::open(file_url(root.path()));
+    ASSERT_TRUE(store) << store.error().message;
+    auto missing = store->fetch_file(abc_sha256, dir.path() / "got");
+    ASSERT_TRUE(missing) << missing.error().message;
+    EXPECT_FALSE(*missing);
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "got"));
+
+    auto added = store->put_file(abc_sha256, dir.path() / "abc.txt");
+    ASSERT_TRUE(added) << added.error().message;
+    EXPECT_TRUE(*added);
+    EXPECT_EQ(read_file(root.path() / "cas" / abc_sha256).value_or("?"), "abc");
+    EXPECT_TRUE(std::filesystem::is_empty(root.path() / "tmp"));
+    added = store->put_file(abc_sha256, dir.path() / "abc.txt");
+    ASSERT_TRUE(added) << added.error().message;
+    EXPECT_FALSE(*added);
+
+    auto found = store->fetch_file(abc_sha256, dir.path() / "got");
+    ASSERT_TRUE(found) << found.error().message;
+    EXPECT_TRUE(*found);
+    EXPECT_EQ(read_file(dir.path() / "got").value_or("?"), "abc");
+    // other contents under the name: an error, nothing left
+    dir.write("junk", "junk");
+    std::filesystem::copy_file(dir.path() / "junk", root.path() / "cas" / abc_sha256, std::filesystem::copy_options::overwrite_existing);
+    auto damaged = store->fetch_file(abc_sha256, dir.path() / "bad");
+    ASSERT_FALSE(damaged);
+    EXPECT_EQ(damaged.error().message, "the build cache '" + file_url(root.path()) + "': cas/" + abc_sha256 + " does not have that SHA-256");
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "bad"));
+}
+
+// Input archives in an HTTP store (cache.md 12.4, 12.5): HEAD, then PUT with If-None-Match: * when it is not there
+TEST(shared_cache, input_archives_in_an_http_store)
+{
+    test::temp_dir dir;
+    dir.write("abc.txt", "abc");
+    test::fake_http_store server{"https://cache.example.com/team", "secret"};
+    auto store = shared_store::open("https://cache.example.com/team", "secret", server.transport());
+    ASSERT_TRUE(store) << store.error().message;
+    auto missing = store->fetch_file(abc_sha256, dir.path() / "got");
+    ASSERT_TRUE(missing) << missing.error().message;
+    EXPECT_FALSE(*missing);
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "got"));
+
+    auto added = store->put_file(abc_sha256, dir.path() / "abc.txt");
+    ASSERT_TRUE(added) << added.error().message;
+    EXPECT_TRUE(*added);
+    EXPECT_EQ(server.files()["cas/" + abc_sha256], "abc");
+    added = store->put_file(abc_sha256, dir.path() / "abc.txt");
+    ASSERT_TRUE(added) << added.error().message;
+    EXPECT_FALSE(*added);
+    std::string const cas = "https://cache.example.com/team/cas/" + abc_sha256;
+    EXPECT_EQ(server.requests(), (std::vector<std::string>{"GET " + cas, "HEAD " + cas, "PUT " + cas, "HEAD " + cas}));
+
+    auto found = store->fetch_file(abc_sha256, dir.path() / "got");
+    ASSERT_TRUE(found) << found.error().message;
+    EXPECT_TRUE(*found);
+    EXPECT_EQ(read_file(dir.path() / "got").value_or("?"), "abc");
+    server.set("cas/" + abc_sha256, "junk");
+    auto damaged = store->fetch_file(abc_sha256, dir.path() / "bad");
+    ASSERT_FALSE(damaged);
+    EXPECT_NE(damaged.error().message.find("does not have that SHA-256"), std::string::npos) << damaged.error().message;
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "bad"));
+
+    // a store out of reach: an error once, then not asked again in this command
+    server.set_failing(true);
+    auto unreachable = shared_store::open("https://cache.example.com/team", "secret", server.transport());
+    auto failed = unreachable->fetch_file(abc_sha256, dir.path() / "got2");
+    ASSERT_FALSE(failed);
+    EXPECT_NE(failed.error().message.find("it is not asked again in this command"), std::string::npos) << failed.error().message;
+    auto quiet = unreachable->fetch_file(abc_sha256, dir.path() / "got2");
+    ASSERT_TRUE(quiet) << quiet.error().message;
+    EXPECT_FALSE(*quiet);
+}
+
+// The stores of the build cache as locations of input archives (cache.md 3.1, 12.5): after the machine's mirrors, before the
+// recipe's own locations; the archives downloaded elsewhere pushed to those with `push`
+TEST(cache, takes_input_archives_from_build_cache_stores)
+{
+    test::temp_dir dir;
+    dir.write("upstream/abc.txt", "abc");
+    dir.write("assets/" + abc_sha256, "abc");
+    std::filesystem::create_directories(dir.path() / "store");
+    std::string const url = file_url(dir.path() / "upstream" / "abc.txt");
+    std::string const gone = file_url(dir.path() / "gone" / "abc.txt");
+    std::string const store_url = file_url(dir.path() / "store");
+    auto store = shared_store::open(store_url);
+    ASSERT_TRUE(store) << store.error().message;
+    std::vector<std::string> fetching, warnings;
+    auto const fresh = [&](std::string const& name) {
+        fetching.clear();
+        warnings.clear();
+        return cache_store::open(dir.path() / name, {.fetching = [&](std::string const& what) { fetching.push_back(what); },
+                                                     .warning = [&](std::string const& what) { warnings.push_back(what); }});
+    };
+
+    {
+        // a file: URL of this machine is pushed only with push-local
+        auto cache = fresh("cache-local");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, true, false}});
+        ASSERT_TRUE(cache->fetch(std::vector<cache_download>{{url, abc_sha256}}, {})[0].has_value());
+        upload_report const report = cache->finish_uploads();
+        EXPECT_TRUE(report.pushed.empty());
+        EXPECT_TRUE(report.warnings.empty());
+        EXPECT_FALSE(std::filesystem::exists(dir.path() / "store" / "cas" / abc_sha256));
+    }
+    {
+        // the store does not have it: the recipe's url, then the upload
+        auto cache = fresh("cache-push");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, true, true}});
+        ASSERT_TRUE(cache->fetch(std::vector<cache_download>{{url, abc_sha256}}, {})[0].has_value());
+        EXPECT_EQ(fetching, std::vector<std::string>{"downloading " + url});
+        upload_report const report = cache->finish_uploads();
+        EXPECT_EQ(report.pushed, std::vector<std::string>{"pushed " + url + " to '" + store_url + "'"});
+        EXPECT_TRUE(report.warnings.empty());
+        EXPECT_EQ(read_file(dir.path() / "store" / "cas" / abc_sha256).value_or("?"), "abc");
+    }
+    {
+        // another machine: from the store, its url never asked
+        auto cache = fresh("cache-take");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, true, true}});
+        auto r = cache->fetch(std::vector<cache_download>{{gone, abc_sha256}}, {});
+        ASSERT_TRUE(r[0].has_value()) << r[0].error().message;
+        EXPECT_EQ(read_file(*r[0]).value_or("?"), "abc");
+        EXPECT_EQ(fetching, std::vector<std::string>{"taken " + gone + " from the build cache '" + store_url + "'"});
+        EXPECT_TRUE(cache->finish_uploads().pushed.empty());  // taken from a store: not pushed again
+        EXPECT_EQ(count_entries(cache->tmp()), 0u);
+    }
+    {
+        // the machine's mirrors before the stores
+        auto cache = fresh("cache-mirror");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_mirrors({.machine = {{file_url(dir.path() / "assets") + "/{sha256}"}, {}, false}});
+        cache->set_source_stores({{*store, false, false}});
+        ASSERT_TRUE(cache->fetch(std::vector<cache_download>{{gone, abc_sha256}}, {})[0].has_value());
+        EXPECT_EQ(fetching, std::vector<std::string>{"downloading " + file_url(dir.path() / "assets" / abc_sha256)});
+    }
+    {
+        // the machine's mirrors-only keeps the stores, which are the machine's
+        auto cache = fresh("cache-only");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_mirrors({.machine = {{}, {}, true}});
+        cache->set_source_stores({{*store, false, false}});
+        ASSERT_TRUE(cache->fetch(std::vector<cache_download>{{gone, abc_sha256}}, {})[0].has_value());
+    }
+    {
+        // a request that may not come from the stores (the source of a recipe otok publish publishes)
+        auto cache = fresh("cache-published");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, false, false}});
+        cache_download d{gone, abc_sha256};
+        d.from_stores = false;
+        auto r = cache->fetch(std::vector<cache_download>{d}, {});
+        ASSERT_FALSE(r[0].has_value());
+        EXPECT_EQ(r[0].error().message.find("the build cache"), std::string::npos) << r[0].error().message;
+    }
+    {
+        // ... unless the store has publish-sources
+        auto cache = fresh("cache-publish-sources");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, false, false, true}});
+        cache_download d{gone, abc_sha256};
+        d.from_stores = false;
+        auto r = cache->fetch(std::vector<cache_download>{d}, {});
+        ASSERT_TRUE(r[0].has_value()) << r[0].error().message;
+        EXPECT_EQ(fetching, std::vector<std::string>{"taken " + gone + " from the build cache '" + store_url + "'"});
+    }
+    {
+        // a miss is named among the locations tried
+        auto cache = fresh("cache-miss");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, false, false}});
+        std::string const other(64, '3');
+        auto r = cache->fetch(std::vector<cache_download>{{gone, other}}, {});
+        ASSERT_FALSE(r[0].has_value());
+        EXPECT_NE(r[0].error().message.find("\n  the build cache '" + store_url + "' does not have it"), std::string::npos) << r[0].error().message;
+        EXPECT_TRUE(warnings.empty());
+    }
+    {
+        // a store out of reach: a warning, the next location
+        test::fake_http_store server{"https://cache.example.com/team"};
+        server.set_failing(true);
+        auto http = shared_store::open("https://cache.example.com/team", "", server.transport());
+        ASSERT_TRUE(http) << http.error().message;
+        auto cache = fresh("cache-unreachable");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*http, true, false}});
+        ASSERT_TRUE(cache->fetch(std::vector<cache_download>{{url, abc_sha256}}, {})[0].has_value());
+        ASSERT_EQ(warnings.size(), 1u);
+        EXPECT_NE(warnings[0].find("the build cache 'https://cache.example.com/team'"), std::string::npos) << warnings[0];
+        EXPECT_EQ(fetching, std::vector<std::string>{"downloading " + url});
+    }
+}
+
+// otok cache push of input archives (cache.md 12.5): the files the cache holds, to the stores given
+TEST(cache, pushes_input_archives)
+{
+    test::temp_dir dir;
+    dir.write("upstream/abc.txt", "abc");
+    std::filesystem::create_directories(dir.path() / "store");
+    std::string const url = file_url(dir.path() / "upstream" / "abc.txt");
+    std::string const store_url = file_url(dir.path() / "store");
+    auto store = shared_store::open(store_url);
+    ASSERT_TRUE(store) << store.error().message;
+    auto cache = cache_store::open(dir.path() / "cache");
+    ASSERT_TRUE(cache.has_value()) << cache.error().message;
+    std::vector<cache_download> const downloads{{url, abc_sha256}, {url, std::string(64, '3')}};
+    ASSERT_TRUE(cache->fetch(std::span{downloads}.first(1), {})[0].has_value());
+    std::vector<source_store> const local{{*store, true, false}}, everything{{*store, true, true}};
+    EXPECT_TRUE(cache->push_downloads(downloads, local).empty());  // a file of this machine
+    auto pushed = cache->push_downloads(downloads, everything);
+    ASSERT_EQ(pushed.size(), 1u);  // what the cache does not hold is left
+    ASSERT_TRUE(pushed[0]) << pushed[0].error().message;
+    EXPECT_EQ(*pushed[0], "pushed " + url + " to '" + store_url + "'");
+    pushed = cache->push_downloads(downloads, everything);
+    ASSERT_EQ(pushed.size(), 1u);
+    ASSERT_TRUE(pushed[0]) << pushed[0].error().message;
+    EXPECT_EQ(*pushed[0], "");
+}
+
+// git commits in the stores of the build cache (cache.md 4, 12.5): the pack of the commit alone, pushed after a fetch, taken by
+// another machine without the repository, its objects checked by git; submodules each by its own commit
+TEST(cache, takes_git_commits_from_build_cache_stores)
+{
+    auto git = test::find_test_git();
+    if (!git) GTEST_SKIP() << "git is not installed";
+    test::temp_dir dir;
+    repositories const r = make_repositories(*git, dir);
+    std::string const later = git_in(*git, dir.path() / "lib", {"rev-parse", "HEAD"});
+    std::filesystem::create_directories(dir.path() / "store");
+    std::string const store_url = file_url(dir.path() / "store");
+    auto store = shared_store::open(store_url);
+    ASSERT_TRUE(store) << store.error().message;
+    std::vector<std::string> fetching, warnings;
+    auto const fresh = [&](std::string const& name) {
+        fetching.clear();
+        warnings.clear();
+        return cache_store::open(dir.path() / name, {.fetching = [&](std::string const& what) { fetching.push_back(what); },
+                                                     .warning = [&](std::string const& what) { warnings.push_back(what); }});
+    };
+    // what the packs left in tmp/: nothing but the git log the cache keeps there
+    auto const leftovers = [](cache_store const& cache) {
+        std::size_t n = 0;
+        for (auto const& e : std::filesystem::directory_iterator{cache.tmp()}) n += e.path().filename() != "git.log";
+        return n;
+    };
+    auto const descriptors = [&] {
+        std::error_code ec;
+        return std::filesystem::exists(dir.path() / "store" / "ac", ec)
+            ? std::distance(std::filesystem::directory_iterator{dir.path() / "store" / "ac"}, std::filesystem::directory_iterator{})
+            : 0;
+    };
+
+    {
+        // a repository of this machine: pushed only with push-local
+        auto cache = fresh("cache-local");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, true, false}});
+        ASSERT_TRUE(cache->git_tree(r.lib_url, r.lib_commit, {}, true, *git).has_value());
+        EXPECT_TRUE(cache->finish_uploads().pushed.empty());
+        EXPECT_EQ(descriptors(), 0);
+    }
+    {
+        auto cache = fresh("cache-push");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, true, true}}, "me");
+        auto tree = cache->git_tree(r.lib_url, r.lib_commit, {}, true, *git);
+        ASSERT_TRUE(tree.has_value()) << tree.error().message;
+        upload_report const report = cache->finish_uploads();
+        EXPECT_TRUE(report.warnings.empty()) << report.warnings.front();
+        ASSERT_EQ(report.pushed.size(), 2u);  // the superproject's commit and the submodule's
+        EXPECT_NE(std::ranges::find(report.pushed, "pushed " + r.lib_url + " (" + r.lib_commit + ") to '" + store_url + "'"), report.pushed.end());
+        EXPECT_EQ(descriptors(), 2);
+        auto d = store->lookup(sha256_hex("git-commit:" + r.lib_commit));
+        ASSERT_TRUE(d && d->has_value());
+        EXPECT_EQ((*d)->pushed_by, "me");
+        EXPECT_EQ(leftovers(*cache), 0u);
+        // a later commit of the same repository, pushed too
+        ASSERT_TRUE(cache->git_tree(r.lib_url, later, {}, false, *git).has_value());
+        EXPECT_EQ(cache->finish_uploads().pushed.size(), 1u);
+    }
+
+    // the upstream repositories gone: another machine takes both commits from the store
+    std::filesystem::rename(dir.path() / "lib", dir.path() / "lib.away");
+    std::filesystem::rename(dir.path() / "sub", dir.path() / "sub.away");
+    {
+        auto cache = fresh("cache-take");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, true, true}});
+        auto tree = cache->git_tree(r.lib_url, r.lib_commit, {}, true, *git);
+        ASSERT_TRUE(tree.has_value()) << tree.error().message;
+        EXPECT_EQ(read_file(*tree / "crlf.txt").value_or("?"), "a\nb\n");
+        EXPECT_EQ(read_file(*tree / "deps" / "sub" / "include" / "sub.h").value_or("?"), "int sub;\n");
+        ASSERT_FALSE(fetching.empty());
+        EXPECT_EQ(fetching.front(), "taken " + r.lib_url + " (" + r.lib_commit + ") from the build cache '" + store_url + "'");
+        EXPECT_TRUE(warnings.empty());
+        EXPECT_TRUE(cache->finish_uploads().pushed.empty());  // taken from a store: not pushed again
+        // the commit alone, no history: the later commit holds the first as its parent, which is not there
+        auto later_tree = cache->git_tree(r.lib_url, later, {}, false, *git);
+        ASSERT_TRUE(later_tree.has_value()) << later_tree.error().message;
+        EXPECT_EQ(read_file(*later_tree / "second.txt").value_or("?"), "2\n");
+        EXPECT_EQ(leftovers(*cache), 0u);
+    }
+    {
+        // not for an input that may not come from the stores, unless the store has publish-sources
+        auto cache = fresh("cache-published");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, false, false}});
+        auto refused = cache->git_tree(r.lib_url, r.lib_commit, {}, false, *git, {}, false);
+        ASSERT_FALSE(refused.has_value());
+        EXPECT_EQ(refused.error().message.find("the build cache"), std::string::npos) << refused.error().message;
+        cache->set_source_stores({{*store, false, false, true}});
+        EXPECT_TRUE(cache->git_tree(r.lib_url, r.lib_commit, {}, false, *git, {}, false).has_value());
+    }
+    {
+        // a descriptor naming the pack of another commit: refused with a warning, never taken
+        std::filesystem::copy_file(dir.path() / "store" / "ac" / sha256_hex("git-commit:" + later),
+            dir.path() / "store" / "ac" / sha256_hex("git-commit:" + r.lib_commit), std::filesystem::copy_options::overwrite_existing);
+        auto cache = fresh("cache-wrong");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, false, false}});
+        auto wrong = cache->git_tree(r.lib_url, r.lib_commit, {}, false, *git);
+        ASSERT_FALSE(wrong.has_value());
+        ASSERT_EQ(warnings.size(), 1u);
+        EXPECT_NE(warnings[0].find("the pack of commit " + r.lib_commit), std::string::npos) << warnings[0];
+        EXPECT_NE(warnings[0].find("does not hold the commit"), std::string::npos) << warnings[0];
+        EXPECT_NE(wrong.error().message.find("no location of " + r.lib_url + " gave commit " + r.lib_commit), std::string::npos)
+            << wrong.error().message;
+        EXPECT_EQ(leftovers(*cache), 0u);
+    }
+    {
+        // a damaged pack: refused by its hash
+        auto d = store->lookup(sha256_hex("git-commit:" + later));
+        ASSERT_TRUE(d && d->has_value());
+        ASSERT_TRUE(write_file_atomic(dir.path() / "store" / "cas" / (*d)->archive, "junk"));
+        auto cache = fresh("cache-damaged");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, false, false}});
+        ASSERT_FALSE(cache->git_tree(r.lib_url, later, {}, false, *git).has_value());
+        ASSERT_EQ(warnings.size(), 1u);
+        EXPECT_NE(warnings[0].find("does not have the SHA-256 and size its descriptor names"), std::string::npos) << warnings[0];
+    }
+    std::filesystem::rename(dir.path() / "lib.away", dir.path() / "lib");
+    std::filesystem::rename(dir.path() / "sub.away", dir.path() / "sub");
+}
+
+// otok cache push of git commits (cache.md 12.5): the commits the cache holds
+TEST(cache, pushes_git_commits)
+{
+    auto git = test::find_test_git();
+    if (!git) GTEST_SKIP() << "git is not installed";
+    test::temp_dir dir;
+    repositories const r = make_repositories(*git, dir);
+    std::filesystem::create_directories(dir.path() / "store");
+    std::string const store_url = file_url(dir.path() / "store");
+    auto store = shared_store::open(store_url);
+    ASSERT_TRUE(store) << store.error().message;
+    auto cache = cache_store::open(dir.path() / "cache");
+    ASSERT_TRUE(cache.has_value()) << cache.error().message;
+    ASSERT_TRUE(cache->git_tree(r.lib_url, r.lib_commit, {}, false, *git).has_value());
+    std::vector<std::pair<std::string, std::string>> const commits{{r.lib_url, r.lib_commit}, {r.lib_url, std::string(40, 'a')}};
+    std::vector<source_store> const local{{*store, true, false}}, everything{{*store, true, true}};
+    EXPECT_TRUE(cache->push_commits(commits, *git, local).empty());
+    auto pushed = cache->push_commits(commits, *git, everything);
+    ASSERT_EQ(pushed.size(), 1u);  // a commit the cache does not hold is left
+    ASSERT_TRUE(pushed[0]) << pushed[0].error().message;
+    EXPECT_EQ(*pushed[0], "pushed " + r.lib_url + " (" + r.lib_commit + ") to '" + store_url + "'");
+    pushed = cache->push_commits(commits, *git, everything);
+    ASSERT_EQ(pushed.size(), 1u);
+    ASSERT_TRUE(pushed[0]) << pushed[0].error().message;
+    EXPECT_EQ(*pushed[0], "");
+}
