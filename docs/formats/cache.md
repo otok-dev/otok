@@ -405,6 +405,11 @@ Not pushed, unless the store has `push-local = true`: a slice whose source or re
 slices (`otok-dev-toml.md` 4) and the slices depending on them, and entries without `licenses/` (made by an earlier
 otok).
 
+`otok publish` pushes the slices of the recipes it publishes (12.2) that its builds find in the local cache too, as if it
+had built them: an earlier run on this machine built them and may have pushed nothing (a dry run of `--working-tree`, whose
+recipe is a path here, or a run without a store). Each store is asked for `ac/<key>` first, and the archive is made only
+for those without it. The slices of their dependencies found in the local cache are not pushed, as in an install.
+
 `otok cache push [<library>…] [--store <url>]` uploads the entries of the project's graphs that the local cache
 holds, of the given libraries or all, to the stores with `push = true` or to the one named; it is an error when no
 store takes them, and a failed upload is an error of the command. `otok cache status` lists the slices of the
@@ -450,7 +455,10 @@ hash matched, as `cas/<sha256>` when absent (`HEAD`, then `PUT` with `If-None-Ma
 `tmp/` and renamed without replacing). An archive whose `url` is a `file:` URL of this machine is pushed only with
 `push-local = true`. Uploads run while the command goes on; it waits for them before garbage collection and its end, and a
 failed upload is a warning. `otok cache push` uploads the archives of the project's inputs that the local cache holds, of
-the given libraries or all.
+the given libraries or all. Once a build of `otok publish` succeeded, the inputs of the recipes it publishes that the local
+cache holds (archives and git commits) are pushed to the stores without them, as `otok cache push` does, after the uploads of
+what it downloaded: an earlier run may have fetched them and pushed nothing (`otok bump`, which downloads the archives of
+the new version without the stores, or a dry run with a recipe of a path).
 
 **Git commits.** A store holds the commits of git inputs too (sources, resources, recipe trees and their submodules), each as
 the pack of the commit alone: the commit, its trees and its blobs, no history, git's own format (a pack of one snapshot

@@ -3437,6 +3437,26 @@ TEST_F(builder_test, publish_takes_dependencies_from_a_build_cache)
     EXPECT_EQ(states["b"], "building built") << out.str();
     EXPECT_EQ(states["a"], "building built") << out.str();
 
+    // what the local cache holds of the recipe published, built and fetched by a run that pushed nothing (a dry run of its
+    // working tree, otok bump's download), is pushed by the next publication to the stores that lack it: its slice and its
+    // source (cache.md 12.3, 12.5); b, a dependency only, is not
+    {
+        test::temp_dir fresh_store;
+        std::string const second_url = file_url(fresh_store.path());
+        std::ofstream{config} << "[[build-cache]]\nurl = \"" << second_url << "\"\npush = true\npush-local = true\n";
+        ASSERT_EQ(run({"publish", "--index", index_arg, "--publisher", "p", "--dry-run", "recipes/a", "--format", "json"}), 0) << err.str();
+        states = slices();
+        EXPECT_EQ(states["a"], "cached") << out.str();
+        EXPECT_EQ(states["b"], "cached") << out.str();
+        EXPECT_EQ(std::distance(std::filesystem::directory_iterator{fresh_store.path() / "ac"}, std::filesystem::directory_iterator{}), 1) << err.str();
+        EXPECT_TRUE(std::filesystem::exists(fresh_store.path() / "cas" / hashes["a"])) << err.str();
+        EXPECT_NE(err.str().find("pushed a 1.0"), std::string::npos) << err.str();
+        // in the store then: nothing sent again
+        ASSERT_EQ(run({"publish", "--index", index_arg, "--publisher", "p", "--dry-run", "recipes/a", "--format", "json"}), 0) << err.str();
+        EXPECT_EQ(err.str().find("pushed "), std::string::npos) << err.str();
+        std::ofstream{config} << "[[build-cache]]\nurl = \"" << url << "\"\npush = true\n";
+    }
+
     // input archives (cache.md 12.5): the source a publication downloads is pushed (with push-local: its URL is a file here)
     std::ofstream{config} << "[[build-cache]]\nurl = \"" << url << "\"\npush = true\npush-local = true\n";
     ASSERT_EQ(run({"clean"}), 0) << err.str();

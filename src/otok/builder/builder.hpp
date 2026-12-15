@@ -347,8 +347,9 @@ private:
     std::optional<std::string> fetch_from_store(std::string const& key, std::filesystem::path const& entry, slice_spec const& spec,
         build_target& target, std::string const& label);
 
-    // Uploads a slice built here to the stores with `push`, as a task of its own (cache.md 12.3).
-    void push_to_stores(std::string const& key, std::filesystem::path const& entry, bool local, std::string const& label);
+    // Uploads a slice built here to the stores with `push`, as a task of its own (cache.md 12.3). With `if_missing`, a slice of
+    // the local cache: the stores are asked first, and the archive is made only for those that lack it.
+    void push_to_stores(std::string const& key, std::filesystem::path const& entry, bool local, std::string const& label, bool if_missing = false);
 
     // Fetches the inputs of a package for building it, once (settings_.fetch).
     result<void> ensure_inputs(std::string const& package);

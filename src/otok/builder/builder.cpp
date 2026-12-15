@@ -2004,7 +2004,7 @@ std::optional<std::string> builder::fetch_from_store(std::string const& key, fs:
     return std::nullopt;
 }
 
-void builder::push_to_stores(std::string const& key, fs::path const& entry, bool local, std::string const& label)
+void builder::push_to_stores(std::string const& key, fs::path const& entry, bool local, std::string const& label, bool if_missing)
 {
     std::vector<build_cache_use const*> to;
     for (build_cache_use const& s : settings_.stores) {
@@ -2012,7 +2012,16 @@ void builder::push_to_stores(std::string const& key, fs::path const& entry, bool
     }
     if (to.empty()) return;
     std::lock_guard lock{push_mutex_};
-    pushes_.emplace_back([this, key, entry, label, to] {
+    pushes_.emplace_back([this, key, entry, label, to = std::move(to), if_missing]() mutable {
+        // a slice of the local cache: most often in the stores already, and its archive is costly to make
+        if (if_missing) {
+            std::erase_if(to, [&](build_cache_use const* s) {
+                auto found = s->store.lookup(key);
+                if (!found) say("warning: cannot push " + label + ": " + found.error().message);
+                return !found || found->has_value();
+            });
+            if (to.empty()) return;
+        }
         fs::path const archive = cache_.tmp() / ("push-" + key.substr(0, 32) + ".tar.zst");
         auto written = write_entry_archive(entry, archive);
         std::error_code ec;
@@ -2389,6 +2398,11 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             cache_.mark_used(out.entry);
             report_slice(slice_event::kind::cached, 0);
             say(label + " " + slice_label(spec) + ": cached" + slice_done(p.id, tool, entry));
+            // a slice of a recipe otok publish publishes, built here before (its dry run, or a bump's): to the stores that
+            // lack it, as if built now (cache.md 12.3); an entry of an otok before the build cache has no licenses/ to push
+            if (!plan.from_stores && plan.known && !settings_.stores.empty() && fs::is_directory(long_path(out.entry / "licenses"), ec)) {
+                push_to_stores(hex, out.entry, plan.local, label + " for " + slice_label(spec), true);
+            }
             return out;
         }
         // damaged (by an older otok, or by hand): removed and built again (cache.md 6.2)

@@ -882,6 +882,7 @@ struct project_inputs
     std::vector<input_request> requests;
     std::vector<std::pair<std::string, std::string>> targets;   // per request: the package key, the resource (empty: the source)
     std::map<std::string, std::pair<std::string, recipe const*>> licensed;  // package key → label, recipe
+    std::vector<bool> published;                                // per request: an input of a recipe otok publish publishes
     bool fetched = false;                                       // all of them fetched already
 };
 
@@ -893,12 +894,13 @@ std::optional<project_inputs> plan_project_inputs(project& p, lock_file const& l
     project_inputs out;
     // a recipe otok publish publishes (built_here): its inputs come from their own locations, which the publication says
     // serve them, from the stores of the build cache only with `publish-sources`, unless --sources-from-build-cache (cache.md 12.5)
-    auto const published_here = [&](resolved_package const& pkg) {
-        if (!ctx.nested || ctx.built_here.empty() || ctx.sources_from_build_cache) return false;
+    auto const published = [&](resolved_package const& pkg) {
+        if (!ctx.nested || ctx.built_here.empty()) return false;
         if (!pkg.chosen.recipe_sha256.empty()) return ctx.built_here.contains(pkg.chosen.recipe_sha256);
         auto hash = tree_hash(pkg.chosen.dir);  // a recipe of a path, as the builder hashes it
         return hash && ctx.built_here.contains(*hash);
     };
+    auto const published_here = [&](resolved_package const& pkg) { return !ctx.sources_from_build_cache && published(pkg); };
     auto const add = [&](resolved_package const& pkg, locked_package const* locked, bool tool) {
         if (!locked || (!everything && pkg.configurations[p.configuration].platforms.empty())) return;
         std::string const name = (tool ? "tool " : "") + package_label(pkg, tool, p.built().tool_packages);
@@ -936,6 +938,7 @@ std::optional<project_inputs> plan_project_inputs(project& p, lock_file const& l
         } else {
             out.requests.push_back({name + " source", locked->source, true, pkg.library, !published_here(pkg)});
             out.targets.emplace_back(key, std::string{});
+            out.published.push_back(published(pkg));
         }
         for (locked_resource const& res : locked->resources) {
             if (dev && dev->resources.contains(res.name)) continue;
@@ -953,6 +956,7 @@ std::optional<project_inputs> plan_project_inputs(project& p, lock_file const& l
             out.requests.push_back({name + " resource " + in_quotes(res.name), res.location, it == declared.end() || it->unpack, pkg.library,
                 !published_here(pkg)});
             out.targets.emplace_back(key, res.name);
+            out.published.push_back(published(pkg));
         }
     };
     // the recipes of otok.dev.toml, when it names any: their directories and resources (otok-dev-toml.md 3)
@@ -1224,6 +1228,27 @@ void use_source_stores(parsed_command const& cmd, project& p, command_context& c
         if (s.sources) sources.push_back({s.store, s.push, s.push_local, s.publish_sources});
     }
     p.cache->set_source_stores(std::move(sources), push_user(ctx));
+}
+
+// The inputs of the recipes otok publish publishes that the local cache holds, to the stores that take pushed inputs (cache.md
+// 12.5): those it downloaded were pushed as it did, but an earlier dry run or otok bump may have fetched them, pushing nothing
+// (its recipe a path of this machine, or bump's download). The stores have most of them already: nothing is sent then.
+void push_published_inputs(parsed_command const& cmd, project& p, std::span<cache_download const> archives,
+    std::span<std::pair<std::string, std::string> const> commits, command_context& ctx)
+{
+    std::vector<source_store> to;
+    for (build_cache_use const& s : project_stores(cmd, p, ctx)) {
+        if (s.push && s.sources) to.push_back({s.store, s.push, s.push_local});
+    }
+    if (to.empty()) return;
+    std::vector<result<std::string>> outcomes = p.cache->push_downloads(archives, to);
+    if (p.git && !commits.empty()) {
+        for (auto& o : p.cache->push_commits(commits, *p.git, to)) outcomes.push_back(std::move(o));
+    }
+    for (auto const& outcome : outcomes) {
+        if (!outcome) warn(ctx, outcome.error().message);
+        else if (!outcome->empty()) ctx.err << *outcome << "\n";
+    }
 }
 
 // The uploads of input archives under way waited for (cache.md 12.5), and what they did told.
@@ -1751,10 +1776,23 @@ int run_install_pipeline(parsed_command const& cmd, command_context& ctx, bool u
             }
         }
     }
+    // the inputs of the recipes otok publish publishes, pushed once they are built even when the local cache had them (cache.md
+    // 12.5): fetched by an earlier dry run, or by otok bump
+    std::vector<cache_download> published_archives;
+    std::vector<std::pair<std::string, std::string>> published_commits;
+    if (planned && ctx.nested && action == cache_action::none) {
+        for (std::size_t i = 0; i < planned->requests.size(); ++i) {
+            if (!planned->published[i]) continue;
+            locked_location const& l = planned->requests[i].location;
+            if (l.type == locked_location::kind::archive) published_archives.push_back({l.url, l.sha256, l.mirrors, planned->requests[i].library});
+            else if (l.type == locked_location::kind::git) published_commits.emplace_back(l.git, l.commit);
+        }
+    }
     bool const ok = inputs_ok && (everything
         || (!none_built() && action != cache_action::none && cache_command(cmd, *p, *fresh, std::move(*planned), targets, std::move(*toolchains), skipped, action, ctx, diags))
         || (!none_built() && action == cache_action::none && build_project(cmd, *p, *fresh, std::move(*planned), targets, std::move(*toolchains), skipped, ctx, diags)));
-    finish_source_uploads(*p, ctx);
+    finish_source_uploads(*p, ctx);  // first: what this command downloaded is in the stores then, and not sent twice
+    if (ok && (!published_archives.empty() || !published_commits.empty())) push_published_inputs(cmd, *p, published_archives, published_commits, ctx);
     report(diags, ctx);
     collect_garbage_if_due(*p, ctx);
     return ok ? 0 : 1;
