@@ -85,6 +85,10 @@ struct toolchain_profile
     // not pushed and not compared with the one built here, whose bytes differ anyway (cl and link of MSVC write time
     // stamps and the paths of the build).
     bool reproducible = true;
+    // Names of programs tool recipes build (perl, make, libtool…) that are the toolchain's own programs here, found in the
+    // slice's PATH: never taken as programs of the machine the recipe should declare (docs/PLAN.md decision 160). Apple:
+    // libtool, cctools' archiver of Xcode's toolchain, which is not GNU libtool.
+    std::vector<std::string> own_programs;
     // The compiler's flag for a standard of a language (otok-toml.md 5.1): C 11 → "-std=c11", C++ 23 → "-std=c++23"; absent: that
     // form. Empty: no flag, the compiler's default (MSVC has no C89 or C99 mode).
     std::function<std::string(language, int standard)> standard_flag;

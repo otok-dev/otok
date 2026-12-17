@@ -279,13 +279,13 @@ result<void> take_commit_pack(git_tool const& git, fs::path const& pack, fs::pat
 }
 
 // Uploads the pack of `commit` of `repo` to each of `to` that has none (cache.md 12.5): per store a line telling of it when this
-// upload added it, nothing when one was there, or an error.
+// upload added it, nothing when one was there, or an error. `purpose` names what it was fetched for (a recipe), may be empty.
 std::vector<result<std::string>> push_commit_pack(git_tool const& git, fs::path const& repo, std::string const& url, std::string const& commit,
-    fs::path const& tmp, std::string const& pushed_by, std::vector<shared_store const*> const& to)
+    fs::path const& tmp, std::string const& pushed_by, std::vector<shared_store const*> const& to, std::string const& purpose = {})
 {
     std::vector<result<std::string>> out;
     std::string const key = commit_key(commit);
-    std::string const what = url + " (" + commit + ")";
+    std::string const what = purpose.empty() ? url + " (" + commit + ")" : purpose + " (" + url + " " + commit + ")";
     fs::path const work = tmp / ("push-git-" + commit.substr(0, 16));
     fs::path const log = tmp / ("push-git-" + commit.substr(0, 16) + ".log");
     std::optional<fs::path> pack;
@@ -401,7 +401,7 @@ struct cache_store::state
 
     // Uploads the pack of `commit` of the repository `repo`, fetched from `url` (refs/otok/<commit> naming it), to the stores
     // that take it, in a thread of its own (cache.md 12.5).
-    void upload_commit(std::string const& url, std::string const& commit, fs::path const& repo, git_tool const& git)
+    void upload_commit(std::string const& url, std::string const& commit, fs::path const& repo, git_tool const& git, std::string const& purpose)
     {
         std::vector<shared_store const*> to;
         for (source_store const& s : source_stores) {
@@ -409,8 +409,8 @@ struct cache_store::state
         }
         if (to.empty()) return;
         std::lock_guard lock{uploads_mutex};
-        uploads.emplace_back([this, url, commit, repo, git, to] {
-            auto lines = push_commit_pack(git, repo, url, commit, tmp, pushed_by, to);
+        uploads.emplace_back([this, url, commit, repo, git, to, purpose] {
+            auto lines = push_commit_pack(git, repo, url, commit, tmp, pushed_by, to, purpose);
             std::lock_guard done{uploads_mutex};
             for (auto& line : lines) {
                 if (!line) uploaded.warnings.push_back(line.error().message);
@@ -1026,7 +1026,7 @@ result<fs::path> cache_store::unpacked_archive(std::string const& sha256)
 }
 
 result<fs::path> cache_store::git_repository(std::string const& url, std::string const& commit, std::string const& tag,
-    git_tool const& git, std::string const& library, bool from_stores)
+    git_tool const& git, std::string const& library, bool from_stores, std::string const& purpose)
 {
     fs::path const repo = state_->root / "git" / git_url_key(url);
     fs::path const log = state_->tmp / "git.log";
@@ -1055,7 +1055,8 @@ result<fs::path> cache_store::git_repository(std::string const& url, std::string
 
     // the commit from one location of the repository
     auto const fetch_from = [&](std::string const& from) -> result<void> {
-        state_->fetching("fetching " + from + " (" + (tag.empty() ? commit : tag) + ")");
+        std::string const at = from + " (" + (tag.empty() ? commit : tag) + ")";
+        state_->fetching(purpose.empty() ? "fetching " + at : "fetching " + purpose + " from " + at);
         // The tag first (cache.md 4): every server serves its tags. A moved tag is an error; a deleted
         // one leaves the fetch by hash.
         if (!tag.empty()) {
@@ -1096,7 +1097,8 @@ result<fs::path> cache_store::git_repository(std::string const& url, std::string
         fs::remove_all(long_path(work), removed);
         if (!ok) return fail("the build cache '" + store.url() + "': the pack of commit " + commit + " of " + url + ": " + ok.error().message);
         if (!present()) return fail("the build cache '" + store.url() + "': its pack of " + url + " does not give commit " + commit);
-        state_->fetching("taken " + url + " (" + commit + ") from the build cache '" + store.url() + "'");
+        state_->fetching(purpose.empty() ? "taken " + url + " (" + commit + ") from the build cache '" + store.url() + "'"
+                                         : "taken " + purpose + " from the build cache '" + store.url() + "' (" + url + " " + commit + ")");
         return true;
     };
     // the URLs rewritten, the stores, then the URL itself, as for archives (cache.md 3.1, 4)
@@ -1131,7 +1133,7 @@ result<fs::path> cache_store::git_repository(std::string const& url, std::string
             // checked by its hash: given to the stores that take inputs, its ref naming it for the pack (cache.md 12.5)
             if (std::ranges::any_of(state_->source_stores, &source_store::push)
                 && run_git(git, {git_dir, "update-ref", "refs/otok/" + commit, commit}, state_->tmp, log)) {
-                state_->upload_commit(url, commit, repo, git);
+                state_->upload_commit(url, commit, repo, git, purpose);
             }
             return repo;
         }
@@ -1198,12 +1200,12 @@ result<fs::path> cache_store::git_tree(std::string const& url, std::string const
 }
 
 result<fs::path> cache_store::git_directory(std::string const& url, std::string const& commit, std::string const& tag,
-    std::string const& path, git_tool const& git, std::string const& library, bool from_stores)
+    std::string const& path, git_tool const& git, std::string const& library, bool from_stores, std::string const& purpose)
 {
     if (path.empty()) return git_tree(url, commit, tag, false, git, library, from_stores);
     std::string const name = "git-" + commit + "-" + sha256_hex(path).substr(0, 16);
     return ensure(state_->root / "sources" / name, "exporting '" + path + "' of " + commit + " of " + url, [&](fs::path const& staging) -> result<void> {
-        auto repo = git_repository(url, commit, tag, git, library, from_stores);
+        auto repo = git_repository(url, commit, tag, git, library, from_stores, purpose);
         if (!repo) return std::unexpected{repo.error()};
         fs::path const log = state_->tmp / "git.log";
         fs::path const tar = state_->tmp / (name + ".tar");

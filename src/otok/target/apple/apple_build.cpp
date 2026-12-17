@@ -694,6 +694,9 @@ public:
         p.meson_host = {{"system", "darwin"}, {"subsystem", names->meson_subsystem}, {"kernel", "xnu"}, {"cpu_family", names->meson_cpu_family},
             {"cpu", slice.arch}, {"endian", "little"}};
         p.prefix_map_flag = "-ffile-prefix-map=";
+        // libtool of Xcode's toolchain is cctools' archiver (b2's darwin toolset makes static libraries with it), not GNU
+        // libtool of the tool recipe, which goes by the same name: not a program of the machine to declare
+        p.own_programs = {"libtool"};
         slice_toolchain& t = p.toolchain;
         t.cc = x.cc;
         t.cxx = x.cxx;

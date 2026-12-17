@@ -134,6 +134,7 @@ struct fake_toolchain
     std::vector<std::string> output_platforms;  // "<library>: <platforms>" of the packages output_problems is given
     std::vector<std::filesystem::path> read_paths;  // toolchain_profile::read_paths
     bool reproducible = true;                   // toolchain_profile::reproducible
+    std::vector<std::string> own_programs;      // toolchain_profile::own_programs
     // the builds of otok publish run at once, each with targets of its own over this one toolchain
     std::mutex mutex;
 };
@@ -173,6 +174,7 @@ public:
         p.cmake_toolchain = "# the fake toolchain\n";
         p.read_paths = t_.read_paths;
         p.reproducible = t_.reproducible;
+        p.own_programs = t_.own_programs;
         return p;
     }
 
@@ -2514,6 +2516,19 @@ TEST_F(builder_test, tells_of_programs_of_the_machine_a_build_runs_undeclared)
     write_recipe("b", "2.0", build_lua("b", "    assert(not pcall(otok.run, { 'perl', '-e', '1' }))\n"), options_of_b + "[toolchains]\nperl = false\n");
     ASSERT_EQ(run({"install"}), 0) << err.str();
     EXPECT_EQ(err.str().find("ran programs of this machine"), std::string::npos) << err.str();
+
+    // a name of the list that is the toolchain's own program here (Apple's libtool, cctools' archiver): run as it is, told of
+    // as nothing
+    std::ofstream{machine.path() / "libtool", std::ios::binary} << "#!/bin/sh\nexit 0\n";
+    std::filesystem::permissions(machine.path() / "libtool", std::filesystem::perms::owner_all);
+    toolchain.own_programs = {"libtool"};
+    write_recipe("b", "2.0", build_lua("b", "    otok.run{ 'libtool', '-static' }\n"), options_of_b);
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_EQ(err.str().find("ran programs of this machine"), std::string::npos) << err.str();
+    toolchain.own_programs.clear();
+    ASSERT_EQ(run({"clean"}), 0) << err.str();
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_NE(err.str().find("does not declare in [toolchains]: libtool ('"), std::string::npos) << err.str();
 }
 
 #endif

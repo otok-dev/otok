@@ -270,7 +270,9 @@ addition; it is built for the tool slice. `tools` is therefore reserved and cann
   slice does not declare, `aclocal`, `autoconf`, `autoheader`, `autom4te`, `automake`, `autoreconf`, `bison`,
   `cmake`, `cpack`, `ctest`, `flex`, `gm4`, `gmake`, `gperf`, `lex`, `libtool`, `libtoolize`, `m4`, `make`, `meson`,
   `nasm`, `ninja`, `perl`, `pkg-config`, `pkgconf`, `python`, `python3`, `yacc`, `yasm`, which records the call and
-  runs that program; otok names those the build ran (`recipe-toml.md` 13). A name the recipe gives as `false` in
+  runs that program; otok names those the build ran (`recipe-toml.md` 13). A name that is a program of the target's own
+toolchain there is left out: on Apple `libtool`, the archiver of Xcode's toolchain (b2's `darwin` toolset makes static
+libraries with it), which is not GNU libtool. A name the recipe gives as `false` in
   `[toolchains]` runs a script that fails as a program not found does. A make, declared or not, gets the jobserver
   as it takes it: before one older than 4.4 its script opens the fifo of `MAKEFLAGS` as descriptors 3 and 4 (6.2), and
   `MAKE` names the script `make`. A path of these scripts that the build writes into the files it installs (Qt keeps

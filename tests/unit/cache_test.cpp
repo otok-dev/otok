@@ -1760,6 +1760,16 @@ TEST(cache, takes_git_commits_from_build_cache_stores)
         EXPECT_EQ(leftovers(*cache), 0u);
     }
     {
+        // a directory of a commit for something named (a recipe tree): the notice names it, then the repository
+        auto cache = fresh("cache-named");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, false, false}});
+        auto tree = cache->git_directory(r.lib_url, r.lib_commit, {}, "deps", *git, {}, true, "the recipe lib 1.0 (r1)");
+        ASSERT_TRUE(tree.has_value()) << tree.error().message;
+        EXPECT_EQ(fetching, (std::vector<std::string>{"taken the recipe lib 1.0 (r1) from the build cache '" + store_url + "' (" + r.lib_url + " "
+            + r.lib_commit + ")"}));
+    }
+    {
         // not for an input that may not come from the stores, unless the store has publish-sources
         auto cache = fresh("cache-published");
         ASSERT_TRUE(cache.has_value()) << cache.error().message;

@@ -1355,7 +1355,9 @@ version_order index_recipe_provider::order(std::string_view library)
 result<std::filesystem::path> fetch_recipe_tree(std::string const& label, std::string const& library, locked_location const& recipe_source,
     std::string const& recipe_sha256, cache_store& cache, git_tool const& git)
 {
-    auto tree = cache.git_directory(recipe_source.git, recipe_source.commit, recipe_source.tag, recipe_source.path, git, library);
+    // the notices name the recipe, not only the repository of many recipes holding it
+    auto tree = cache.git_directory(recipe_source.git, recipe_source.commit, recipe_source.tag, recipe_source.path, git, library, true,
+        "the recipe " + label);
     if (!tree) return fail("cannot fetch the recipe " + label + ": " + tree.error().message);
     auto hash = tree_hash(*tree);
     if (!hash) return fail("the recipe " + label + ": " + hash.error().message);

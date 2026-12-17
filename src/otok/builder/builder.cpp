@@ -2962,7 +2962,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
                 launchers.insert_or_assign(name, std::move(l));
             }
             for (std::string const& name : detail::recipe_programs()) {
-                if (launchers.contains(name)) continue;
+                if (launchers.contains(name) || std::ranges::find(profile->own_programs, name) != profile->own_programs.end()) continue;
                 auto const found = find_program(name, slice.toolchain.env, "/");
                 if (!found) continue;  // not on this machine: the build finds none, as before
                 detail::launcher_spec l{*found};

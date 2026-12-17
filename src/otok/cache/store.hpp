@@ -187,9 +187,11 @@ public:
         bool submodules, git_tool const& git, std::string const& library = {}, bool from_stores = true);
 
     // sources/git-<commit>-<path hash>/ (cache.md 5): the directory `path` of `commit` alone, at the root of
-    // the entry, for recipe trees; the whole tree of git_tree when `path` is empty.
+    // the entry, for recipe trees; the whole tree of git_tree when `path` is empty. `purpose` says what the commit is fetched
+    // for in the notices of fetching it ("the recipe zlib 1.3.2 (r1)"); empty: the URL alone.
     result<std::filesystem::path> git_directory(std::string const& url, std::string const& commit, std::string const& tag,
-        std::string const& path, git_tool const& git, std::string const& library = {}, bool from_stores = true);
+        std::string const& path, git_tool const& git, std::string const& library = {}, bool from_stores = true,
+        std::string const& purpose = {});
 
     // The entry `entry` (a path in the cache), created if missing (cache.md 6): `make` builds it in a
     // staging path under tmp(), which is then renamed to `entry`. `description` names it in wait notices. `waited`, when
@@ -215,7 +217,7 @@ public:
 private:
     // git/<url key>/ containing `commit`.
     result<std::filesystem::path> git_repository(std::string const& url, std::string const& commit, std::string const& tag,
-        git_tool const& git, std::string const& library, bool from_stores);
+        git_tool const& git, std::string const& library, bool from_stores, std::string const& purpose = {});
 
     // open and try_open_exclusive; without `wait`, nothing when cache.lock is held in a conflicting mode.
     static result<std::optional<cache_store>> open_with(std::filesystem::path const& root, cache_notices notices, cache_access access,
