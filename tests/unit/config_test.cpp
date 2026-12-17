@@ -371,6 +371,45 @@ TEST(config, load_config_reads_paths_against_the_file)
     EXPECT_EQ(c->cache_dir, (dir.path() / "machine" / "cache").lexically_normal());
 }
 
+// part-size (config.md 2.3, cache.md 12.6): bytes or K, M, G; 0 or at least 1M; OTOK_BUILD_CACHE_PART_SIZE for the variables' stores
+TEST(config, build_cache_part_size)
+{
+    diagnostics d;
+    auto c = parse_config("[[build-cache]]\nurl = \"https://a\"\npart-size = \"64M\"\n[[build-cache]]\nurl = \"https://b\"\npart-size = 2097152\n"
+        "[[build-cache]]\nurl = \"https://c\"\npart-size = \"1G\"\n[[build-cache]]\nurl = \"https://d\"\npart-size = 0\n[[build-cache]]\nurl = \"https://e\"\n",
+        "config.toml", d);
+    ASSERT_TRUE(c.has_value()) << messages(d);
+    ASSERT_EQ(c->build_caches->size(), 5u);
+    EXPECT_EQ((*c->build_caches)[0].part_size, 64u << 20);
+    EXPECT_EQ((*c->build_caches)[1].part_size, 2u << 20);
+    EXPECT_EQ((*c->build_caches)[2].part_size, 1u << 30);
+    EXPECT_EQ((*c->build_caches)[3].part_size, 0u);
+    EXPECT_EQ((*c->build_caches)[4].part_size, 0u);
+
+    diagnostics e;
+    EXPECT_FALSE(parse_config("[[build-cache]]\nurl = \"https://a\"\npart-size = \"64MB\"\n[[build-cache]]\nurl = \"https://b\"\npart-size = 1000\n"
+        "[[build-cache]]\nurl = \"https://c\"\npart-size = true\n", "config.toml", e).has_value());
+    std::string const m = messages(e);
+    EXPECT_NE(m.find("'part-size' in build-cache[1] must be 0 or a size of at least 1M, in bytes or with K, M or G ('64M'), not '64MB'"),
+        std::string::npos) << m;
+    EXPECT_NE(m.find("'part-size' in build-cache[2] must be 0 or a size of at least 1M, in bytes or with K, M or G ('64M'), not '1000'"),
+        std::string::npos) << m;
+    EXPECT_NE(m.find("'part-size' in build-cache[3]"), std::string::npos) << m;
+
+    config_file file;
+    file.cache_dir = "/c";
+    file.build_caches = std::vector<build_cache_store>{{"https://file-store", true}};
+    diagnostics f;
+    auto r = resolve_config(file, fake({{"OTOK_BUILD_CACHE_PUSH", "https://ci"}, {"OTOK_BUILD_CACHE_PART_SIZE", "90M"}}), f);
+    ASSERT_TRUE(r.has_value()) << messages(f);
+    ASSERT_EQ(r->build_caches.size(), 2u);
+    EXPECT_EQ(r->build_caches[0].part_size, 0u);  // the file's
+    EXPECT_EQ(r->build_caches[1].part_size, 90u << 20);
+    diagnostics g;
+    EXPECT_FALSE(resolve_config(file, fake({{"OTOK_BUILD_CACHE_PART_SIZE", "-1"}}), g).has_value());
+    EXPECT_NE(messages(g).find("OTOK_BUILD_CACHE_PART_SIZE must be 0 or a size of at least 1M"), std::string::npos) << messages(g);
+}
+
 TEST(config, build_cache_urls_are_checked)
 {
     diagnostics d;

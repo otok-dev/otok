@@ -389,7 +389,7 @@ struct cache_store::state
         std::lock_guard lock{uploads_mutex};
         uploads.emplace_back([this, sha256, url, file, to] {
             for (shared_store const* s : to) {
-                auto added = s->put_file(sha256, file);
+                auto added = s->put_file(sha256, file, tmp, pushed_by);
                 std::lock_guard done{uploads_mutex};
                 if (!added) uploaded.warnings.push_back("cannot push " + url + ": " + added.error().message);
                 else if (*added) uploaded.pushed.push_back("pushed " + url + " to '" + s->url() + "'");
@@ -608,7 +608,7 @@ std::vector<result<std::string>> cache_store::push_downloads(std::span<cache_dow
         if (!fs::exists(path, ec)) continue;
         for (source_store const& s : to) {
             if (!s.push || (d.url.starts_with("file:") && !s.push_local)) continue;
-            auto added = s.store.put_file(d.sha256, path);
+            auto added = s.store.put_file(d.sha256, path, state_->tmp, state_->pushed_by);
             if (!added) out.push_back(fail("cannot push " + d.url + ": " + added.error().message));
             else out.push_back(*added ? "pushed " + d.url + " to '" + s.store.url() + "'" : std::string{});
         }

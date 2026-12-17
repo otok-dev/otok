@@ -329,7 +329,7 @@ descriptors are not Bazel's; nginx with WebDAV; a generic Artifactory repository
 
 ```text
 <base>/
-├── cas/<sha256>        # the archive of a slice entry, or an input archive (12.5), named by its own SHA-256 (64 hex digits)
+├── cas/<sha256>        # the archive of a slice entry, an input archive (12.5) or a part of one (12.6), named by its own SHA-256 (64 hex digits)
 └── ac/<slice key>      # the descriptor of the slice: the full 64 hex digits of its key (cache-key.md 3)
 ```
 
@@ -355,7 +355,9 @@ otok = "0.6.0"                     # its version
 time = 2026-11-24T10:15:00Z
 ```
 
-An unknown key is ignored; a `format` other than `1` makes the entry absent for that reader, with a warning.
+The descriptor of an archive cut into parts has `format = 2` and `parts`, the SHA-256 of each part in order (12.6). An
+unknown key is ignored; a `format` other than `1` and `2` makes the entry absent for that reader, with a warning (an otok
+before 0.7.15 reads `1` alone).
 
 ### 12.2 Lookup
 
@@ -439,10 +441,11 @@ share `cas/` with them, both named by their contents.
 
 **Reading.** The stores are locations of an archive after the mirrors of the project and the machine and before the
 recipe's own (3.1). A file the store gives is checked against the hash as a download is; one with other contents is a
-warning naming the store, and the next location is tried. `404` (or no file in a directory store) is a miss, said only
-in the error that no location gave the file. A store that cannot be reached is a warning once and is not asked again in
-the command (12.2). A directory store's file is marked as used as its descriptors are (12.1). They are asked by
-`install`, `update` and `fetch`, not with `--offline`, `--frozen` or `--no-build-cache`.
+warning naming the store, and the next location is tried. `404` (or no file in a directory store) is a miss once the
+descriptor of its parts is not there either (12.6), said only in the error that no location gave the file. A store that
+cannot be reached is a warning once and is not asked again in the command (12.2). A directory store's file is marked as
+used as its descriptors are (12.1). They are asked by `install`, `update` and `fetch`, not with `--offline`, `--frozen` or
+`--no-build-cache`.
 
 `otok publish` takes the inputs of the recipes it publishes (those of 12.2) from a store only when the store has
 `publish-sources = true` (`config.md` 2.3), or from every store with `--sources-from-build-cache`: their own locations must
@@ -482,3 +485,26 @@ contents, so the URL is not in the key and a fork or mirror holding the commit f
   so the trees of recipes from git come from them too. `otok publish` fetches the trees of the recipes it publishes itself,
   from their remotes and without the stores, before it builds (the publication says that the remote serves them); their git
   sources follow the rule of their archives above.
+
+### 12.6 Parts
+
+A server may refuse a request body above a size: a proxy in front of the store (Cloudflare refuses bodies above 100 MB on
+its free plan) or the server's own limit. A store with `part-size` (`config.md` 2.3; `OTOK_BUILD_CACHE_PART_SIZE` for the
+stores of the variables) receives what is larger than that size cut into parts, each part `part-size` bytes but the last.
+Without it nothing is cut; reading needs no setting: every otok from 0.7.15 reads parts.
+
+- **Parts.** Each part is `cas/<sha256 of the part>`, written as an input archive is (only when absent, 12.3). Parts are
+  named by their contents, so two pushes share the parts they have in common, and a part never clashes with an archive.
+- **Slices and git commits.** Their descriptor (12.1) has `format = 2`, `archive` and `size` of the whole, and `parts`,
+  the parts in order. The parts are written before the descriptor, so a reader never finds a descriptor naming parts that
+  were not written. An otok reading only format `1` takes such an entry as absent, with a warning, and builds the slice
+  or fetches the commit from its URL.
+- **Input archives.** An input archive cut into parts has no `cas/<sha256>`, and a descriptor like that of a slice under
+  `ac/<sha256 of "parts:<sha256>">`, whose `archive` is the input's SHA-256. A reader that finds no `cas/<sha256>` asks
+  for that descriptor: one more request for each archive the store does not have. Nothing is cut when the store has the
+  archive whole, pushed by a machine without `part-size`.
+- **Reading.** The parts are downloaded in order and joined; the whole is checked against `archive` and `size` (the hash
+  of the recipe for an input), as an archive is. A part missing (pruned before its descriptor) makes the entry absent from
+  that store, with a warning, and the store is still asked for the others; a part with other contents fails the check of
+  the whole.
+- **Pruning.** A store prunes parts as other files of `cas/`; a descriptor naming a part pruned gives a miss (above).

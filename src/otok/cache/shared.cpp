@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <ctime>
+#include <fstream>
 #include <system_error>
 #include <vector>
 
@@ -72,9 +73,14 @@ std::string temporary_name()
 
 std::string descriptor_text(entry_descriptor const& d)
 {
-    std::string text = "format = " + std::to_string(descriptor_format) + "\n";
+    std::string text = "format = " + std::to_string(d.parts.empty() ? descriptor_format : parted_descriptor_format) + "\n";
     text += "archive = " + toml_quoted(d.archive) + "\n";
     text += "size = " + std::to_string(d.size) + "\n";
+    if (!d.parts.empty()) {
+        text += "parts = [";
+        for (std::size_t i = 0; i < d.parts.size(); ++i) text += (i ? ", " : "") + toml_quoted(d.parts[i]);
+        text += "]\n";
+    }
     text += "pushed-by = " + toml_quoted(d.pushed_by) + "\n";
     text += "machine = " + toml_quoted(d.machine) + "\n";
     text += "otok = " + toml_quoted(d.otok) + "\n";
@@ -92,7 +98,7 @@ result<entry_descriptor> read_descriptor(std::string_view text, std::string cons
     }
     auto const format = t["format"].value<std::int64_t>();
     if (!format) return fail("the descriptor " + where + " has no 'format'");
-    if (*format != descriptor_format) {
+    if (*format != descriptor_format && *format != parted_descriptor_format) {
         return fail("the descriptor " + where + " has the format " + std::to_string(*format) + ", which this otok does not read");
     }
     entry_descriptor d;
@@ -101,6 +107,16 @@ result<entry_descriptor> read_descriptor(std::string_view text, std::string cons
     auto const size = t["size"].value<std::int64_t>();
     if (!size || *size < 0) return fail("the descriptor " + where + " has no 'size'");
     d.size = static_cast<std::uint64_t>(*size);
+    // its parts (cache.md 12.6): a descriptor of format 1 names the archive itself, whatever else it says
+    if (*format == parted_descriptor_format) {
+        toml::array const* parts = t["parts"].as_array();
+        if (!parts || parts->empty()) return fail("the descriptor " + where + " has no 'parts'");
+        for (toml::node const& part : *parts) {
+            auto const hash = part.value<std::string>();
+            if (!hash || !is_hex64(*hash)) return fail("the descriptor " + where + " has a part that is not 64 hex digits");
+            d.parts.push_back(*hash);
+        }
+    }
     d.pushed_by = t["pushed-by"].value_or(std::string{});
     d.machine = t["machine"].value_or(std::string{});
     d.otok = t["otok"].value_or(std::string{});
@@ -111,6 +127,11 @@ result<entry_descriptor> read_descriptor(std::string_view text, std::string cons
         d.time = text_of;
     }
     return d;
+}
+
+std::string parted_input_key(std::string const& sha256)
+{
+    return sha256_hex("parts:" + sha256);
 }
 
 std::string host_name()
@@ -144,6 +165,7 @@ struct shared_store::state
     std::string url;
     std::string token;
     fs::path directory;         // a file: store; empty: HTTP
+    std::uint64_t part_size = 0;  // what is larger is cut into parts of this size (cache.md 12.6); 0: never
     std::string base;           // an HTTP store: its URL without a final `/`
     http_transport transport;   // an HTTP store's requests
     // an HTTP store that failed (cache.md 12.2): not asked again in this command
@@ -179,10 +201,12 @@ struct shared_store::state
 
 shared_store::shared_store(std::shared_ptr<state const> s) : state_{std::move(s)} {}
 
-result<shared_store> shared_store::open(std::string const& url, std::string token, http_transport transport, http_settings settings)
+result<shared_store> shared_store::open(std::string const& url, std::string token, http_transport transport, http_settings settings,
+    std::uint64_t part_size)
 {
     auto s = std::make_shared<state>();
     s->url = url;
+    s->part_size = part_size;
     s->token = std::move(token);
     if (url.starts_with("https://") || url.starts_with("http://")) {
         s->base = url;
@@ -236,8 +260,45 @@ result<void> shared_store::download(entry_descriptor const& d, fs::path const& f
     state const& s = *state_;
     std::error_code ec;
     fs::remove(long_path(file), ec);
-    if (s.directory.empty()) {
-        if (s.unreachable) return fail(s.where() + " is not asked again in this command");
+    if (s.directory.empty() && s.unreachable) return fail(s.where() + " is not asked again in this command");
+    if (!d.parts.empty()) {
+        // the parts in order, each appended to `file` (cache.md 12.6)
+        fs::path const piece = file.parent_path() / (path_to_utf8(file.filename()) + ".part");
+        auto const failed = [&](std::unexpected<error> e) {
+            fs::remove(long_path(piece), ec);
+            fs::remove(long_path(file), ec);
+            return e;
+        };
+        std::ofstream out{long_path(file), std::ios::binary};
+        if (!out) return fail("cannot write '" + path_to_utf8(file) + "'");
+        for (std::string const& part : d.parts) {
+            fs::path from = s.directory / "cas" / part;
+            if (s.directory.empty()) {
+                auto reply = s.call("GET", "cas/" + part, {}, {}, piece);
+                if (reply && reply->status == 404) {
+                    out.close();
+                    return failed(fail(s.where() + ": cas/" + part + ", a part of cas/" + d.archive + ", is missing"));
+                }
+                if (!reply || reply->status != 200) {
+                    out.close();
+                    return failed(s.broken(!reply ? reply.error().message : "GET cas/" + part + ": " + http_status_text(reply->status)));
+                }
+                from = piece;
+            } else if (!fs::exists(long_path(from), ec)) {
+                out.close();
+                return failed(fail(s.where() + ": cas/" + part + ", a part of cas/" + d.archive + ", is missing"));
+            }
+            std::ifstream in{long_path(from), std::ios::binary};
+            out << in.rdbuf();
+            if (!in || !out) {
+                out.close();
+                return failed(fail(s.where() + ": cannot join cas/" + part + " into '" + path_to_utf8(file) + "'"));
+            }
+        }
+        out.close();
+        fs::remove(long_path(piece), ec);
+        if (!out) return failed(fail("cannot write '" + path_to_utf8(file) + "'"));
+    } else if (s.directory.empty()) {
         auto reply = s.call("GET", "cas/" + d.archive, {}, {}, file);
         if (!reply || reply->status != 200) {
             fs::remove(long_path(file), ec);
@@ -303,33 +364,82 @@ result<bool> shared_store::put_cas(std::string const& sha256, fs::path const& fi
     return *moved;
 }
 
+// `file`, of `d.size` bytes, as parts of the store's part size in cas/, written into `tmp` one at a time; their names into
+// `d.parts` (cache.md 12.6).
+result<void> shared_store::put_parts(fs::path const& file, fs::path const& tmp, entry_descriptor& d) const
+{
+    state const& s = *state_;
+    d.parts.clear();
+    std::ifstream in{long_path(file), std::ios::binary};
+    if (!in) return fail("cannot read '" + path_to_utf8(file) + "'");
+    fs::path const piece = tmp / (path_to_utf8(file.filename()) + ".part");
+    std::error_code ec;
+    std::vector<char> buffer(std::size_t{1} << 20);
+    std::uint64_t done = 0;
+    while (done < d.size) {
+        std::uint64_t const length = std::min<std::uint64_t>(s.part_size, d.size - done);
+        std::uint64_t written = 0;
+        {
+            std::ofstream out{long_path(piece), std::ios::binary | std::ios::trunc};
+            while (out && written < length) {
+                auto const chunk = static_cast<std::streamsize>(std::min<std::uint64_t>(buffer.size(), length - written));
+                in.read(buffer.data(), chunk);
+                if (in.gcount() != chunk) break;
+                out.write(buffer.data(), chunk);
+                written += static_cast<std::uint64_t>(chunk);
+            }
+            out.close();
+            if (!out) written = 0;
+        }
+        auto hash = written == length ? sha256_file(piece) : fail("cannot cut '" + path_to_utf8(file) + "' into parts");
+        auto stored = hash ? put_cas(*hash, piece, "application/octet-stream") : std::unexpected{hash.error()};
+        fs::remove(long_path(piece), ec);
+        if (!stored) return std::unexpected{stored.error()};
+        d.parts.push_back(*hash);
+        done += length;
+    }
+    return {};
+}
+
 result<bool> shared_store::fetch_file(std::string const& sha256, fs::path const& file) const
 {
     state const& s = *state_;
     std::error_code ec;
     fs::remove(long_path(file), ec);
+    bool whole = false;
     if (s.directory.empty()) {
         if (s.unreachable) return false;
         auto reply = s.call("GET", "cas/" + sha256, {}, {}, file);
-        if (reply && reply->status == 404) {
-            fs::remove(long_path(file), ec);
-            return false;
-        }
-        if (!reply || reply->status != 200) {
+        if (!reply || (reply->status != 200 && reply->status != 404)) {
             fs::remove(long_path(file), ec);
             return s.broken(!reply ? reply.error().message : "GET cas/" + sha256 + ": " + http_status_text(reply->status));
         }
+        whole = reply->status == 200;
+        if (!whole) fs::remove(long_path(file), ec);
     } else {
         fs::path const stored = s.directory / "cas" / sha256;
-        if (!fs::exists(long_path(stored), ec)) return false;
-        fs::copy_file(long_path(stored), long_path(file), ec);
-        if (ec) {
-            fs::remove(long_path(file), ec);
-            return fail(s.where() + ": cannot copy cas/" + sha256 + ": " + ec.message());
+        if (fs::exists(long_path(stored), ec)) {
+            fs::copy_file(long_path(stored), long_path(file), ec);
+            if (ec) {
+                fs::remove(long_path(file), ec);
+                return fail(s.where() + ": cannot copy cas/" + sha256 + ": " + ec.message());
+            }
+            // its last use, by which the store may be pruned (cache.md 12.1)
+            auto const time = fs::last_write_time(long_path(stored), ec);
+            if (!ec && fs::file_time_type::clock::now() - time > std::chrono::hours{24}) fs::last_write_time(long_path(stored), fs::file_time_type::clock::now(), ec);
+            whole = true;
         }
-        // its last use, by which the store may be pruned (cache.md 12.1)
-        auto const time = fs::last_write_time(long_path(stored), ec);
-        if (!ec && fs::file_time_type::clock::now() - time > std::chrono::hours{24}) fs::last_write_time(long_path(stored), fs::file_time_type::clock::now(), ec);
+    }
+    if (!whole) {
+        // cut into parts, which its descriptor names (cache.md 12.6)
+        std::string const key = parted_input_key(sha256);
+        auto found = lookup(key);
+        if (!found) return std::unexpected{found.error()};
+        if (!*found) return false;
+        if ((*found)->archive != sha256 || (*found)->parts.empty()) return fail(s.where() + ": ac/" + key + " does not name the parts of cas/" + sha256);
+        // checked against its SHA-256 and size there
+        if (auto ok = download(**found, file); !ok) return std::unexpected{ok.error()};
+        return true;
     }
     auto hash = sha256_file(file);
     if (!hash || *hash != sha256) {
@@ -339,12 +449,37 @@ result<bool> shared_store::fetch_file(std::string const& sha256, fs::path const&
     return true;
 }
 
-result<bool> shared_store::put_file(std::string const& sha256, fs::path const& file) const
+result<bool> shared_store::put_file(std::string const& sha256, fs::path const& file, fs::path const& tmp, std::string const& pushed_by) const
 {
-    return put_cas(sha256, file, "application/octet-stream");
+    state const& s = *state_;
+    std::error_code ec;
+    std::uintmax_t const size = fs::file_size(long_path(file), ec);
+    if (ec) return fail("cannot read '" + path_to_utf8(file) + "': " + ec.message());
+    if (s.part_size == 0 || size <= s.part_size) return put_cas(sha256, file, "application/octet-stream");
+    // cut into parts (cache.md 12.6), unless the store has it whole: pushed by a machine that does not cut
+    if (s.directory.empty()) {
+        if (s.unreachable) return fail(s.where() + " is not asked again in this command");
+        auto stored = s.call("HEAD", "cas/" + sha256);
+        if (!stored) return s.broken(stored.error().message);
+        if (stored->status == 200) return false;
+    } else if (fs::exists(long_path(s.directory / "cas" / sha256), ec)) {
+        return false;
+    }
+    entry_descriptor const d = describe_push(archive_written{sha256, size}, pushed_by);
+    auto pushed = push_to(parted_input_key(sha256), file, d, tmp.empty() ? file.parent_path() : tmp, "application/octet-stream");
+    if (!pushed) return std::unexpected{pushed.error()};
+    return pushed->added;
 }
 
 result<push_outcome> shared_store::push(std::string const& key, fs::path const& archive, entry_descriptor const& d) const
+{
+    return push_to(key, archive, d, archive.parent_path(), "application/zstd");
+}
+
+// `file` as cas/<d.archive>, or as parts when it is larger than the part size, then `d` as ac/<key>, each only when absent;
+// files of the upload are written into `tmp`.
+result<push_outcome> shared_store::push_to(std::string const& key, fs::path const& file, entry_descriptor const& d, fs::path const& tmp,
+    std::string const& content_type) const
 {
     state const& s = *state_;
     push_outcome out;
@@ -352,6 +487,14 @@ result<push_outcome> shared_store::push(std::string const& key, fs::path const& 
     auto const compare = [&](std::string const& text) {
         auto other = read_descriptor(text, "ac/" + key + " of " + s.where());
         if (other && other->archive != d.archive) out.other = std::move(*other);
+    };
+    // the archive, or its parts, which the descriptor sent then names
+    entry_descriptor sent = d;
+    sent.parts.clear();
+    auto const upload = [&]() -> result<void> {
+        if (s.part_size != 0 && d.size > s.part_size) return put_parts(file, tmp, sent);
+        if (auto stored = put_cas(d.archive, file, content_type); !stored) return std::unexpected{stored.error()};
+        return {};
     };
     if (s.directory.empty()) {
         if (s.unreachable) return fail(s.where() + " is not asked again in this command");
@@ -364,9 +507,9 @@ result<push_outcome> shared_store::push(std::string const& key, fs::path const& 
         }
         if (there->status != 404) return s.broken("GET ac/" + key + ": " + http_status_text(there->status));
         // the archive first, so that a reader never finds a descriptor naming nothing; not sent again when it is there
-        if (auto stored = put_cas(d.archive, archive, "application/zstd"); !stored) return std::unexpected{stored.error()};
-        fs::path const text_file = archive.parent_path() / (archive.filename().string() + ".ac");
-        if (auto ok = write_file_atomic(text_file, descriptor_text(d)); !ok) return std::unexpected{ok.error()};
+        if (auto ok = upload(); !ok) return std::unexpected{ok.error()};
+        fs::path const text_file = tmp / (path_to_utf8(file.filename()) + ".ac");
+        if (auto ok = write_file_atomic(text_file, descriptor_text(sent)); !ok) return std::unexpected{ok.error()};
         auto put = s.call("PUT", "ac/" + key, {"If-None-Match: *", "Content-Type: application/toml"}, text_file);
         std::error_code ec;
         fs::remove(long_path(text_file), ec);
@@ -384,12 +527,12 @@ result<push_outcome> shared_store::push(std::string const& key, fs::path const& 
 
     fs::path const& base = s.directory;
     std::error_code ec;
-    if (auto stored = put_cas(d.archive, archive, "application/zstd"); !stored) return std::unexpected{stored.error()};
+    if (auto ok = upload(); !ok) return std::unexpected{ok.error()};
     fs::create_directories(long_path(base / "ac"), ec);
     if (ec) return fail(s.where() + ": cannot create ac/: " + ec.message());
     fs::path const descriptor = base / "ac" / key;
     fs::path const temporary = base / "tmp" / temporary_name();
-    if (auto ok = write_file_atomic(temporary, descriptor_text(d)); !ok) return fail(s.where() + ": " + ok.error().message);
+    if (auto ok = write_file_atomic(temporary, descriptor_text(sent)); !ok) return fail(s.where() + ": " + ok.error().message);
     auto moved = move_file_if_absent(temporary, descriptor);
     if (!moved || !*moved) fs::remove(long_path(temporary), ec);
     if (!moved) return fail(s.where() + ": " + moved.error().message);

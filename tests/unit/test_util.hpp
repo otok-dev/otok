@@ -273,6 +273,11 @@ public:
         std::lock_guard lock{state_->m};
         state_->files[path] = std::move(content);
     }
+    void remove(std::string const& path)
+    {
+        std::lock_guard lock{state_->m};
+        state_->files.erase(path);
+    }
     std::vector<std::string> requests() const
     {
         std::lock_guard lock{state_->m};

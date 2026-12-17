@@ -1192,7 +1192,7 @@ std::vector<build_cache_use> open_build_caches(parsed_command const& cmd, machin
             token = std::move(*text);
             while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) token.pop_back();
         }
-        auto store = shared_store::open(s.url, std::move(token), transport_of(ctx, config));
+        auto store = shared_store::open(s.url, std::move(token), transport_of(ctx, config), {}, s.part_size);
         if (!store) {
             warn(ctx, store.error().message + "; it is not used");
             continue;

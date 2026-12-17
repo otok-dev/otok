@@ -38,6 +38,7 @@ struct build_cache_store
     std::string token;              // OTOK_BUILD_CACHE_TOKEN; empty: none. Never printed
     bool sources = true;            // also input archives: asked for them, given those downloaded (cache.md 12.5)
     bool publish_sources = false;   // otok publish takes the inputs of the recipes it publishes from it too (cache.md 12.5)
+    std::uint64_t part_size = 0;    // what is pushed larger than this is cut into parts of this size (cache.md 12.6); 0: never
 };
 
 // What config.toml says; keys it does not set are empty.

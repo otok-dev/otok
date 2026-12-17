@@ -26,7 +26,7 @@ output is accepted only in `otok.toml` or a recipe.
 | `asset-mirror` | URL template, or array of them | — | `OTOK_ASSET_MIRROR` (templates separated by spaces) | Mirrors of archive inputs addressed by their sha256 (2.1). |
 | `url-rewrite` | array of tables `{ from, to }` | — | — | Other locations of the inputs under a URL prefix (2.1). |
 | `mirrors-only` | boolean, or array of library names | `false` | `OTOK_MIRRORS_ONLY` (a boolean) | Fetch inputs only from this machine's `asset-mirror` and rewritten URLs, never from the locations recipes and projects name (2.1). |
-| `build-cache` | array of tables | — | `OTOK_BUILD_CACHE`, `OTOK_BUILD_CACHE_PUSH`, `OTOK_BUILD_CACHE_PUBLISH_SOURCES`, `OTOK_BUILD_CACHE_TOKEN` (2.3) | Stores of the organization sharing slice entries and input archives among its machines (2.3, `cache.md` 12); `--no-build-cache` turns them off for one run. |
+| `build-cache` | array of tables | — | `OTOK_BUILD_CACHE`, `OTOK_BUILD_CACHE_PUSH`, `OTOK_BUILD_CACHE_PUBLISH_SOURCES`, `OTOK_BUILD_CACHE_PART_SIZE`, `OTOK_BUILD_CACHE_TOKEN` (2.3) | Stores of the organization sharing slice entries and input archives among its machines (2.3, `cache.md` 12); `--no-build-cache` turns them off for one run. |
 | `proxy` | URL | from `HTTPS_PROXY` / `HTTP_PROXY` | `OTOK_PROXY` | HTTP(S) proxy for all downloads. |
 | `cache-max-age` | integer ≥ 0 (days) | `30` | `OTOK_CACHE_MAX_AGE` | Cache entries unused for longer are removed by the automatic garbage collection (`cache.md` 9); `0` turns it off. |
 | `sandbox` | boolean | `true` | `OTOK_SANDBOX` | Run build processes in the host's sandbox (`build-lua-api.md` 7.1): `sandbox-exec` on macOS, `bwrap` (bubblewrap) of `PATH` on Linux, which otok tries once per command; on Windows an AppContainer (`otok.build`, no capabilities) with `otok-sandbox.dll` injected into every build process. `false` (or `--no-sandbox` for one run) is for a host without a sandbox or a tool the sandbox stops, and every build warns about it; with `true` on a host where the sandbox cannot be made, builds fail rather than run unisolated; results are the same, so it is not part of any cache key. |
@@ -136,12 +136,13 @@ push = true
 | `sources` | boolean | `true` | Hold inputs too: asked for the archives and git commits of sources, resources and recipes missing here, given those fetched with `push` (`cache.md` 12.5); `false`: slices alone. `push-local` also uploads the inputs of files and repositories of this machine. |
 | `publish-sources` | boolean | `false` | `otok publish` takes from it also the sources and resources of the recipes it publishes, as `--sources-from-build-cache` does for every store (`cache.md` 12.5): for a store filled from their own locations, such as the organization's publisher's. |
 | `token-file` | path | — | A file whose contents, without a final line break, are sent as `Authorization: Bearer <token>` to an HTTP store; `~/` is the home directory. |
+| `part-size` | integer or string | `0` | What is pushed larger than this is cut into parts of this size (`cache.md` 12.6): bytes, or a number followed by `K`, `M` or `G` (powers of 1024), such as `"64M"` for a server behind a proxy refusing bodies above 100 MB; `0` cuts nothing, another size is at least `1M`. Readers need no setting. |
 
 Stores are asked in the order they are written. `OTOK_BUILD_CACHE` replaces the array: URLs separated by spaces, all
 read only, then `OTOK_BUILD_CACHE_PUSH` names one of them (or another URL, added after them) that is also pushed to,
 `OTOK_BUILD_CACHE_PUBLISH_SOURCES` (`1`, `0`, `true`, `false`, `yes`, `no`) is `publish-sources` of every store of the
-variables, and `OTOK_BUILD_CACHE_TOKEN` is the token of every HTTP store of the variables: the forms of CI, whose secrets come as
-variables. An empty `OTOK_BUILD_CACHE` is no store. A machine setting, a store changes where a slice comes from, never
+variables, `OTOK_BUILD_CACHE_PART_SIZE` (as `part-size`, `64M`) their `part-size`, and `OTOK_BUILD_CACHE_TOKEN` is the
+token of every HTTP store of the variables: the forms of CI, whose secrets come as variables. An empty `OTOK_BUILD_CACHE` is no store. A machine setting, a store changes where a slice comes from, never
 what is built (common 1.6).
 
 ## 3. Strictness

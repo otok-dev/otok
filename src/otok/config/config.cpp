@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <limits>
 #include <thread>
 
 #include "otok/core/fs.hpp"
@@ -48,6 +49,32 @@ std::optional<std::int64_t> parse_integer(std::string_view s)
     auto const [end, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
     if (ec != std::errc{} || end != s.data() + s.size()) return std::nullopt;
     return value;
+}
+
+// `part-size` of a store (config.md 2.3): bytes, or a number followed by K, M or G (1024, 1024², 1024³); 0 cuts nothing,
+// another size is at least 1M.
+std::optional<std::uint64_t> parse_part_size(std::string_view s)
+{
+    std::uint64_t unit = 1;
+    if (!s.empty()) {
+        switch (s.back()) {
+        case 'K': unit = std::uint64_t{1} << 10; break;
+        case 'M': unit = std::uint64_t{1} << 20; break;
+        case 'G': unit = std::uint64_t{1} << 30; break;
+        default: break;
+        }
+        if (unit != 1) s.remove_suffix(1);
+    }
+    auto const n = parse_integer(s);
+    if (!n || *n < 0 || static_cast<std::uint64_t>(*n) > std::numeric_limits<std::uint64_t>::max() / unit) return std::nullopt;
+    std::uint64_t const size = static_cast<std::uint64_t>(*n) * unit;
+    if (size != 0 && size < (std::uint64_t{1} << 20)) return std::nullopt;
+    return size;
+}
+
+std::string part_size_problem(std::string const& value)
+{
+    return "must be 0 or a size of at least 1M, in bytes or with K, M or G ('64M'), not '" + value + "'";
 }
 
 std::optional<std::string> non_empty(environment const& env, std::string_view name)
@@ -170,6 +197,14 @@ std::optional<config_file> parse_config(std::string_view content, std::string co
             store.push_local = s.boolean("push-local").value_or(false);
             store.sources = s.boolean("sources").value_or(true);
             store.publish_sources = s.boolean("publish-sources").value_or(false);
+            if (toml::node const* size = s.node("part-size")) {
+                std::string text;
+                if (auto const i = size->as_integer()) text = std::to_string(i->get());
+                else if (auto const t = size->as_string()) text = t->get();
+                auto const value = size->is_integer() || size->is_string() ? parse_part_size(text) : std::nullopt;
+                if (!value) s.error(s.position("part-size"), s.describe("part-size") + " " + part_size_problem(text));
+                else store.part_size = *value;
+            }
             if (auto token = s.string("token-file")) {
                 if (token->empty()) s.error(s.position("token-file"), s.describe("token-file") + " must not be empty");
                 store.token_file = std::move(*token);
@@ -296,9 +331,17 @@ std::optional<machine_config> resolve_config(config_file const& file, environmen
         if (!value) diags.error({}, "OTOK_BUILD_CACHE_PUBLISH_SOURCES must be 1, 0, true, false, yes or no, not '" + *publish + "'");
         else variable_publish = *value;
     }
+    // OTOK_BUILD_CACHE_PART_SIZE: `part-size` of every store of the variables
+    std::uint64_t variable_part_size = 0;
+    if (auto size = non_empty(env, "OTOK_BUILD_CACHE_PART_SIZE")) {
+        auto value = parse_part_size(*size);
+        if (!value) diags.error({}, "OTOK_BUILD_CACHE_PART_SIZE " + part_size_problem(*size));
+        else variable_part_size = *value;
+    }
     auto const of_variables = [&](std::string const& url, bool push) {
         build_cache_store s{url, push, false, {}, variable_token};
         s.publish_sources = variable_publish;
+        s.part_size = variable_part_size;
         return s;
     };
     if (auto stores = env("OTOK_BUILD_CACHE")) {

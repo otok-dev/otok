@@ -1085,9 +1085,29 @@ TEST(shared_cache, descriptors)
     EXPECT_EQ(back->machine, "build-07");
     EXPECT_EQ(back->time, "2026-11-24T10:15:00Z");
 
-    auto newer = read_descriptor("format = 2\n", "ac/x");
+    auto newer = read_descriptor("format = 3\n", "ac/x");
     ASSERT_FALSE(newer);
-    EXPECT_EQ(newer.error().message, "the descriptor ac/x has the format 2, which this otok does not read");
+    EXPECT_EQ(newer.error().message, "the descriptor ac/x has the format 3, which this otok does not read");
+
+    // an archive cut into parts (cache.md 12.6): format 2, which older otok do not read
+    entry_descriptor parted = d;
+    parted.parts = {std::string(64, 'c'), std::string(64, 'd')};
+    std::string const parted_text = descriptor_text(parted);
+    EXPECT_EQ(parted_text, "format = 2\narchive = \"" + std::string(64, 'b') + "\"\nsize = 42\nparts = [\"" + std::string(64, 'c') + "\", \""
+        + std::string(64, 'd') + "\"]\npushed-by = \"ci\"\nmachine = \"build-07\"\notok = \"0.6.0\"\ntime = 2026-11-24T10:15:00Z\n");
+    auto parts_back = read_descriptor(parted_text, "ac/x");
+    ASSERT_TRUE(parts_back) << parts_back.error().message;
+    EXPECT_EQ(parts_back->parts, parted.parts);
+    auto no_parts = read_descriptor("format = 2\narchive = \"" + std::string(64, 'b') + "\"\nsize = 1\n", "ac/x");
+    ASSERT_FALSE(no_parts);
+    EXPECT_EQ(no_parts.error().message, "the descriptor ac/x has no 'parts'");
+    auto bad_part = read_descriptor("format = 2\narchive = \"" + std::string(64, 'b') + "\"\nsize = 1\nparts = [\"abc\"]\n", "ac/x");
+    ASSERT_FALSE(bad_part);
+    EXPECT_EQ(bad_part.error().message, "the descriptor ac/x has a part that is not 64 hex digits");
+    // format 1 names the archive itself, whatever else it says
+    auto whole = read_descriptor(text + "parts = [\"" + std::string(64, 'c') + "\"]\n", "ac/x");
+    ASSERT_TRUE(whole) << whole.error().message;
+    EXPECT_TRUE(whole->parts.empty());
     auto bad = read_descriptor("format = 1\narchive = \"abc\"\nsize = 1\n", "ac/x");
     ASSERT_FALSE(bad);
     EXPECT_EQ(bad.error().message, "the descriptor ac/x has no 'archive' of 64 hex digits");
@@ -1309,7 +1329,9 @@ TEST(shared_cache, input_archives_in_an_http_store)
     ASSERT_TRUE(added) << added.error().message;
     EXPECT_FALSE(*added);
     std::string const cas = "https://cache.example.com/team/cas/" + abc_sha256;
-    EXPECT_EQ(server.requests(), (std::vector<std::string>{"GET " + cas, "HEAD " + cas, "PUT " + cas, "HEAD " + cas}));
+    // a miss asks for the descriptor of its parts too (cache.md 12.6)
+    std::string const parted = "https://cache.example.com/team/ac/" + parted_input_key(abc_sha256);
+    EXPECT_EQ(server.requests(), (std::vector<std::string>{"GET " + cas, "GET " + parted, "HEAD " + cas, "PUT " + cas, "HEAD " + cas}));
 
     auto found = store->fetch_file(abc_sha256, dir.path() / "got");
     ASSERT_TRUE(found) << found.error().message;
@@ -1330,6 +1352,180 @@ TEST(shared_cache, input_archives_in_an_http_store)
     auto quiet = unreachable->fetch_file(abc_sha256, dir.path() / "got2");
     ASSERT_TRUE(quiet) << quiet.error().message;
     EXPECT_FALSE(*quiet);
+}
+
+namespace {
+
+// 2500 bytes in three parts of 1000 (cache.md 12.6); their SHA-256 from Python's hashlib
+std::string const parted_contents = std::string(1000, 'a') + std::string(1000, 'b') + std::string(500, 'c');
+std::string const parted_sha256 = "5b0a939ca491d0a52118d3d0f3814d3c65992cc7e54eb08da6979f960b56d93d";
+std::vector<std::string> const parted_parts = {"41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3",
+    "f6f118e120e52be0bd0cfdf2794cd12c07686cc871235ac2f11459378e6d235b", "7c6f8c01dedcb774f794755b54de21d9f6cfe53ee742a4f0d43edc339831acbb"};
+// the SHA-256 of "parts:<parted_sha256>"
+std::string const parted_input = "7bf0776ca4e492c6351dfc63194aa43a2a5c866494c733bdfe4b7ec1b874be27";
+
+}
+
+// Archives larger than the part size cut into parts in cas/, named by a descriptor of format 2 (cache.md 12.6): a directory store
+TEST(shared_cache, parts_in_a_directory_store)
+{
+    test::temp_dir dir, root;
+    dir.write("big", parted_contents);
+    std::string const key(64, 'e');
+    std::string const url = file_url(root.path());
+    auto store = shared_store::open(url, "", {}, {}, 1000);
+    ASSERT_TRUE(store) << store.error().message;
+    entry_descriptor const d = describe_push(archive_written{parted_sha256, 2500}, "me");
+    auto pushed = store->push(key, dir.path() / "big", d);
+    ASSERT_TRUE(pushed) << pushed.error().message;
+    EXPECT_TRUE(pushed->added);
+    EXPECT_FALSE(std::filesystem::exists(root.path() / "cas" / parted_sha256));
+    EXPECT_EQ(read_file(root.path() / "cas" / parted_parts[0]).value_or("?"), std::string(1000, 'a'));
+    EXPECT_EQ(read_file(root.path() / "cas" / parted_parts[2]).value_or("?"), std::string(500, 'c'));
+    EXPECT_TRUE(std::filesystem::is_empty(root.path() / "tmp"));
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "big.part"));
+
+    // read by any store of this otok, whatever its own part size
+    auto reader = shared_store::open(url);
+    auto found = reader->lookup(key);
+    ASSERT_TRUE(found && found->has_value());
+    EXPECT_EQ((*found)->archive, parted_sha256);
+    EXPECT_EQ((*found)->parts, parted_parts);
+    auto got = reader->download(**found, dir.path() / "got");
+    ASSERT_TRUE(got) << got.error().message;
+    EXPECT_EQ(read_file(dir.path() / "got").value_or("?"), parted_contents);
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "got.part"));
+
+    // a part gone (pruned): an error, nothing left
+    std::filesystem::remove(root.path() / "cas" / parted_parts[1]);
+    auto missing = reader->download(**found, dir.path() / "bad");
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error().message, "the build cache '" + url + "': cas/" + parted_parts[1] + ", a part of cas/" + parted_sha256 + ", is missing");
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "bad"));
+
+    // as large as a part: whole
+    test::temp_dir small_root;
+    auto small = shared_store::open(file_url(small_root.path()), "", {}, {}, 2500);
+    pushed = small->push(key, dir.path() / "big", d);
+    ASSERT_TRUE(pushed) << pushed.error().message;
+    EXPECT_EQ(read_file(small_root.path() / "cas" / parted_sha256).value_or("?"), parted_contents);
+    EXPECT_EQ(read_file(small_root.path() / "ac" / key).value_or("?"), descriptor_text(d));
+}
+
+// The same over HTTP (cache.md 12.4, 12.6): each part a PUT of its own, the descriptor last; a part missing leaves the store asked
+TEST(shared_cache, parts_in_an_http_store)
+{
+    test::temp_dir dir;
+    dir.write("big", parted_contents);
+    std::string const key(64, 'e');
+    test::fake_http_store server{"https://cache.example.com/team", "secret"};
+    auto store = shared_store::open("https://cache.example.com/team", "secret", server.transport(), {}, 1000);
+    ASSERT_TRUE(store) << store.error().message;
+    entry_descriptor const d = describe_push(archive_written{parted_sha256, 2500}, "me");
+    auto pushed = store->push(key, dir.path() / "big", d);
+    ASSERT_TRUE(pushed) << pushed.error().message;
+    EXPECT_TRUE(pushed->added);
+    std::string const base = "https://cache.example.com/team/";
+    std::vector<std::string> expected{"GET " + base + "ac/" + key};
+    for (std::string const& part : parted_parts) {
+        expected.push_back("HEAD " + base + "cas/" + part);
+        expected.push_back("PUT " + base + "cas/" + part);
+    }
+    expected.push_back("PUT " + base + "ac/" + key);
+    EXPECT_EQ(server.requests(), expected);
+    auto files = server.files();
+    EXPECT_EQ(files.count("cas/" + parted_sha256), 0u);
+    EXPECT_EQ(files["cas/" + parted_parts[1]], std::string(1000, 'b'));
+    entry_descriptor sent = d;
+    sent.parts = parted_parts;
+    EXPECT_EQ(files["ac/" + key], descriptor_text(sent));
+
+    auto found = store->lookup(key);
+    ASSERT_TRUE(found && found->has_value());
+    auto got = store->download(**found, dir.path() / "got");
+    ASSERT_TRUE(got) << got.error().message;
+    EXPECT_EQ(read_file(dir.path() / "got").value_or("?"), parted_contents);
+
+    // a part damaged: the whole is checked
+    server.set("cas/" + parted_parts[2], std::string(500, 'x'));
+    auto damaged = store->download(**found, dir.path() / "bad");
+    ASSERT_FALSE(damaged);
+    EXPECT_NE(damaged.error().message.find("does not have the SHA-256 and size its descriptor names"), std::string::npos) << damaged.error().message;
+    // a part missing: an error, and the store is still asked
+    server.remove("cas/" + parted_parts[2]);
+    auto missing = store->download(**found, dir.path() / "bad");
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error().message, "the build cache 'https://cache.example.com/team': cas/" + parted_parts[2] + ", a part of cas/" + parted_sha256
+        + ", is missing");
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "bad"));
+    auto again = store->lookup(key);
+    ASSERT_TRUE(again && again->has_value());
+}
+
+// Input archives larger than the part size: parts and a descriptor ac/<SHA-256 of "parts:<sha256>"> (cache.md 12.5, 12.6)
+TEST(shared_cache, input_archives_in_parts)
+{
+    test::temp_dir dir, root, tmp;
+    dir.write("big", parted_contents);
+    EXPECT_EQ(parted_input_key(parted_sha256), parted_input);
+
+    // a directory store
+    std::string const url = file_url(root.path());
+    auto store = shared_store::open(url, "", {}, {}, 1000);
+    auto added = store->put_file(parted_sha256, dir.path() / "big", tmp.path(), "me");
+    ASSERT_TRUE(added) << added.error().message;
+    EXPECT_TRUE(*added);
+    EXPECT_FALSE(std::filesystem::exists(root.path() / "cas" / parted_sha256));
+    EXPECT_TRUE(std::filesystem::exists(root.path() / "cas" / parted_parts[0]));
+    EXPECT_TRUE(std::filesystem::exists(root.path() / "ac" / parted_input));
+    EXPECT_TRUE(std::filesystem::is_empty(tmp.path()));
+    added = store->put_file(parted_sha256, dir.path() / "big", tmp.path(), "me");
+    ASSERT_TRUE(added) << added.error().message;
+    EXPECT_FALSE(*added);
+    auto reader = shared_store::open(url);
+    auto found = reader->fetch_file(parted_sha256, dir.path() / "got");
+    ASSERT_TRUE(found) << found.error().message;
+    EXPECT_TRUE(*found);
+    EXPECT_EQ(read_file(dir.path() / "got").value_or("?"), parted_contents);
+
+    // an HTTP store
+    test::fake_http_store server{"https://cache.example.com/team"};
+    auto http = shared_store::open("https://cache.example.com/team", "", server.transport(), {}, 1000);
+    added = http->put_file(parted_sha256, dir.path() / "big", tmp.path(), "me");
+    ASSERT_TRUE(added) << added.error().message;
+    EXPECT_TRUE(*added);
+    auto files = server.files();
+    EXPECT_EQ(files.count("cas/" + parted_sha256), 0u);
+    EXPECT_EQ(files["cas/" + parted_parts[2]], std::string(500, 'c'));
+    auto d = read_descriptor(files["ac/" + parted_input], "ac/x");
+    ASSERT_TRUE(d) << d.error().message;
+    EXPECT_EQ(d->archive, parted_sha256);
+    EXPECT_EQ(d->size, 2500u);
+    EXPECT_EQ(d->parts, parted_parts);
+    EXPECT_EQ(d->pushed_by, "me");
+    EXPECT_TRUE(std::filesystem::is_empty(tmp.path()));
+    auto fetched = http->fetch_file(parted_sha256, dir.path() / "got2");
+    ASSERT_TRUE(fetched) << fetched.error().message;
+    EXPECT_TRUE(*fetched);
+    EXPECT_EQ(read_file(dir.path() / "got2").value_or("?"), parted_contents);
+
+    // there whole, pushed by a machine that does not cut: nothing sent
+    test::fake_http_store whole{"https://whole.example.com"};
+    whole.set("cas/" + parted_sha256, parted_contents);
+    auto cutting = shared_store::open("https://whole.example.com", "", whole.transport(), {}, 1000);
+    added = cutting->put_file(parted_sha256, dir.path() / "big", tmp.path(), "me");
+    ASSERT_TRUE(added) << added.error().message;
+    EXPECT_FALSE(*added);
+    EXPECT_EQ(whole.files().size(), 1u);
+
+    // a descriptor naming another archive: an error
+    whole.remove("cas/" + parted_sha256);
+    auto plain = shared_store::open("https://whole.example.com", "", whole.transport());
+    whole.set("ac/" + parted_input, "format = 2\narchive = \"" + abc_sha256 + "\"\nsize = 3\nparts = [\"" + parted_parts[0] + "\"]\n");
+    auto wrong = plain->fetch_file(parted_sha256, dir.path() / "got3");
+    ASSERT_FALSE(wrong);
+    EXPECT_EQ(wrong.error().message, "the build cache 'https://whole.example.com': ac/" + parted_input + " does not name the parts of cas/" + parted_sha256);
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "got3"));
 }
 
 // The stores of the build cache as locations of input archives (cache.md 3.1, 12.5): after the machine's mirrors, before the
