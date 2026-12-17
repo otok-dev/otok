@@ -43,7 +43,7 @@ namespace {
 
 // Bumped when the meaning of a key changes, or when otok changes what it gives builds (cache-key.md 2).
 constexpr char const* key_format = "1";
-constexpr char const* toolchain_profile_version = "12";  // 2: -DNDEBUG, /MD, -ffile-prefix-map; 3: /Z7, @rpath install names; 4: CMake MSVC settings; 5: $ORIGIN in RUNPATH; 6: --build of configure; 7: relocated .pc files; 8: the windows target's -fuse-ld, -Wno-register; 9: the native target's clean environment and CMake searches; 10: CMake's OBJC, OBJCXX and ASM flags; 11: the static archives inside dynamic slices hidden, -fPIC on Linux; 12: the GNU dialects of the C and C++ standards (-std=gnu11, -std=gnu++17)
+constexpr char const* toolchain_profile_version = "13";  // 2: -DNDEBUG, /MD, -ffile-prefix-map; 3: /Z7, @rpath install names; 4: CMake MSVC settings; 5: $ORIGIN in RUNPATH; 6: --build of configure; 7: relocated .pc files; 8: the windows target's -fuse-ld, -Wno-register; 9: the native target's clean environment and CMake searches; 10: CMake's OBJC, OBJCXX and ASM flags; 11: the static archives inside dynamic slices hidden, -fPIC on Linux; 12: the GNU dialects of the C and C++ standards (-std=gnu11, -std=gnu++17); 13: reproducible MSVC builds (/Brepro, /pathmap, _LINK_)
 
 // 1980-01-01, the earliest time zip archives can store (build-lua-api.md 5).
 constexpr char const* source_date_epoch = "315532800";
@@ -747,6 +747,7 @@ std::string cmake_flags(slice_toolchain const& t)
            "set(CMAKE_EXE_LINKER_FLAGS_INIT \"" + ld + "\")\n"
            "set(CMAKE_SHARED_LINKER_FLAGS_INIT \"" + ld + "\")\n"
            "set(CMAKE_MODULE_LINKER_FLAGS_INIT \"" + ld + "\")\n";
+    if (!t.arflags.empty()) text += "set(CMAKE_STATIC_LINKER_FLAGS_INIT \"" + cmake_flags_string(t.arflags) + "\")\n";
     if (t.configurations.empty()) {
         return text + "foreach(otok_lang C CXX OBJC OBJCXX)\n"
                       "    foreach(otok_config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)\n"
@@ -918,7 +919,14 @@ result<std::string> meson_machine_file(slice_toolchain const& t, std::map<std::s
         binary("objc", t.cc);
         binary("objcpp", t.cxx);
     }
-    binary("ar", t.ar);
+    if (t.arflags.empty() || binaries.contains("ar")) {
+        binary("ar", t.ar);
+    } else if (!t.ar.empty()) {
+        // lib /Brepro: the archiver with its flags (build-lua-api.md 6.2)
+        std::vector<std::string> ar{t.ar};
+        ar.insert(ar.end(), t.arflags.begin(), t.arflags.end());
+        text += "ar = " + array(ar) + "\n";
+    }
     binary("strip", t.strip);
     binary("pkg-config", pkg_config);
     for (auto const& [name, program] : binaries) text += name + " = " + (program.size() == 1 ? quoted(program.front()) : array(program)) + "\n";
@@ -1482,6 +1490,7 @@ std::expected<std::vector<built_package>, std::vector<error>> builder::build_all
             l.from = from[i];
             l.store = store_of[i];
             l.local_input = plans[i]->local;
+            l.reproducible = plans[i]->profile.reproducible;
             l.licenses = !l.dev && fs::is_directory(long_path(plans[i]->entry / "licenses"), ec);
             settings_.locate_only->push_back(std::move(l));
         }
@@ -2004,7 +2013,7 @@ std::optional<std::string> builder::fetch_from_store(std::string const& key, fs:
     return std::nullopt;
 }
 
-void builder::push_to_stores(std::string const& key, fs::path const& entry, bool local, std::string const& label, bool if_missing)
+void builder::push_to_stores(std::string const& key, fs::path const& entry, bool local, std::string const& label, bool reproducible)
 {
     std::vector<build_cache_use const*> to;
     for (build_cache_use const& s : settings_.stores) {
@@ -2012,16 +2021,15 @@ void builder::push_to_stores(std::string const& key, fs::path const& entry, bool
     }
     if (to.empty()) return;
     std::lock_guard lock{push_mutex_};
-    pushes_.emplace_back([this, key, entry, label, to = std::move(to), if_missing]() mutable {
-        // a slice of the local cache: most often in the stores already, and its archive is costly to make
-        if (if_missing) {
-            std::erase_if(to, [&](build_cache_use const* s) {
-                auto found = s->store.lookup(key);
-                if (!found) say("warning: cannot push " + label + ": " + found.error().message);
-                return !found || found->has_value();
-            });
-            if (to.empty()) return;
-        }
+    pushes_.emplace_back([this, key, entry, label, to = std::move(to), reproducible]() mutable {
+        // each store's ac/<key> read first: a slice another machine pushed meanwhile, or one of the local cache, is there most
+        // often, and the archive is costly to make; what a store has is kept as it is (cache.md 12.3)
+        std::erase_if(to, [&](build_cache_use const* s) {
+            auto found = s->store.lookup(key);
+            if (!found) say("warning: cannot push " + label + ": " + found.error().message);
+            return !found || found->has_value();
+        });
+        if (to.empty()) return;
         fs::path const archive = cache_.tmp() / ("push-" + key.substr(0, 32) + ".tar.zst");
         auto written = write_entry_archive(entry, archive);
         std::error_code ec;
@@ -2035,7 +2043,7 @@ void builder::push_to_stores(std::string const& key, fs::path const& entry, bool
             auto pushed = s->store.push(key, archive, d);
             if (!pushed) {
                 say("warning: cannot push " + label + ": " + pushed.error().message);
-            } else if (pushed->other) {
+            } else if (pushed->other && reproducible) {
                 say("warning: " + label + " is in '" + s->store.url() + "' already with other contents (pushed by '" + pushed->other->pushed_by
                     + "' from '" + pushed->other->machine + "'): its build is not reproducible; the first push stays");
             } else if (pushed->added) {
@@ -2401,7 +2409,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             // a slice of a recipe otok publish publishes, built here before (its dry run, or a bump's): to the stores that
             // lack it, as if built now (cache.md 12.3); an entry of an otok before the build cache has no licenses/ to push
             if (!plan.from_stores && plan.known && !settings_.stores.empty() && fs::is_directory(long_path(out.entry / "licenses"), ec)) {
-                push_to_stores(hex, out.entry, plan.local, label + " for " + slice_label(spec), true);
+                push_to_stores(hex, out.entry, plan.local, label + " for " + slice_label(spec), plan.profile.reproducible);
             }
             return out;
         }
@@ -3411,7 +3419,9 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             std::lock_guard lock{mutex_};
             if (auto const it = planned_.find(own); it != planned_.end()) mine = it->second;
         }
-        if (mine && mine->known && mine->key == hex) push_to_stores(hex, out.entry, mine->local, label + " for " + slice_label(spec));
+        if (mine && mine->known && mine->key == hex) {
+            push_to_stores(hex, out.entry, mine->local, label + " for " + slice_label(spec), plan.profile.reproducible);
+        }
     }
     return out;
 }

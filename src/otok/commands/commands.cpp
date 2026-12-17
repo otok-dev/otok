@@ -1349,8 +1349,22 @@ bool cache_command(parsed_command const& cmd, project& p, lock_file const& lock,
         }
         fs::path const archive = p.cache->tmp() / ("push-" + l.key.substr(0, 32) + ".tar.zst");
         std::optional<archive_written> written;
+        bool known = false;  // in a store already, no archive made
         for (build_cache_use const& s : stores) {
             if (!s.push || (l.local_input && !s.push_local)) continue;
+            // a toolchain that is not reproducible: what the store has is as good, no archive made to compare (cache.md 12.3)
+            if (!l.reproducible) {
+                auto there = s.store.lookup(l.key);
+                if (!there) {
+                    diags.error({}, "cannot push " + label(l) + ": " + there.error().message);
+                    continue;
+                }
+                if (*there) {
+                    ++present;
+                    known = true;
+                    continue;
+                }
+            }
             if (!written) {
                 auto made = write_entry_archive(l.entry, archive);
                 if (!made) {
@@ -1362,7 +1376,7 @@ bool cache_command(parsed_command const& cmd, project& p, lock_file const& lock,
             auto outcome = s.store.push(l.key, archive, describe_push(*written, user));
             if (!outcome) {
                 diags.error({}, "cannot push " + label(l) + ": " + outcome.error().message);
-            } else if (outcome->other) {
+            } else if (outcome->other && l.reproducible) {
                 warn(ctx, label(l) + " is in '" + s.store.url() + "' already with other contents (pushed by '" + outcome->other->pushed_by + "' from '"
                     + outcome->other->machine + "'): its build is not reproducible; the first push stays");
                 ++present;
@@ -1373,7 +1387,7 @@ bool cache_command(parsed_command const& cmd, project& p, lock_file const& lock,
                 ++present;
             }
         }
-        if (!written) ++left;
+        if (!written && !known) ++left;
         std::error_code ec;
         fs::remove(long_path(archive), ec);
     }

@@ -122,6 +122,7 @@ A read-only table. Paths are absolute, with `/` as separator on every host.
 | `install_name_tool` | path or empty | Where dynamic libraries need `@rpath/` install names (dynamic `apple` slices, 8): the tool that sets them; empty elsewhere. |
 | `rpath` | string | The `RUNPATH` entry by which a dynamic library finds the other libraries of its slice, in the directory it is in: `$ORIGIN` in dynamic slices of targets whose libraries are ELF shared objects (`linux`), empty elsewhere (macOS has `@rpath/` install names, Windows looks beside the DLL, Android's loader finds an app's libraries by name). The helpers set it (6.2); a recipe that links with its own makefiles sets it itself. |
 | `cflags`, `cxxflags`, `ldflags` | array of strings | Target, sysroot, deployment and reproducibility flags (`-ffile-prefix-map`; `-fPIC` on Linux and Android, where a static library may end up inside a dynamic one, `otok-toml.md` 5), then the configuration's (`-O2 -DNDEBUG` / `-O0 -g`; MSVC `/O2 /DNDEBUG /MD` / `/Od /Z7 /MDd`), then in `cxxflags` the C++ standard's (`-std=gnu++23`, MSVC `/std:c++latest`; `otok-toml.md` 5.1), then in `ldflags` of a dynamic slice those hiding the static libraries inside it (`-Wl,--exclude-libs,libssl.a:libcrypto.a`, `-Wl,-load_hidden,<archive>`; `otok-toml.md` 5.2), then the defines of the dependencies' products (`-DLZMA_API_STATIC`; 4) in `cflags` and `cxxflags`, then the project's (`otok-toml.md` 4.3). A build linking with its own commands passes `ldflags` to them before its libraries. |
+| `arflags` | array of strings | The archiver's flags beside those a build gives it: MSVC's `lib` `/Brepro` (no time stamps in its archives, `cache.md` 12.3), which it reads from its command line alone; empty elsewhere. `otok.cmake`, `otok.meson` and `otok.b2` give them (6.2); a build running the archiver itself passes them (OpenSSL's `ARFLAGS`). |
 | `driver_flags` | array of strings | The flags that choose the machine the compiler builds for, which belong to the compiler's command itself: a build system that passes the compiler only some of `cflags` or `ldflags` still builds for the slice with `cc` or `cxx` followed by them. They are also the first of `cflags` and `cxxflags`, and of `ldflags` when the target gives link flags, so build systems that take the compiler and the flags apart see what they always saw. Android `--target=<triple>` (3.3), Apple `-target <triple> -isysroot <sdk_path>` (3.2), clang-cl `--target=<triple>` (3.4); empty where the compiler builds for the slice without them (`linux`, MSVC). `otok.autotools` and `otok.make` put them into `CC` and `CXX` (6.2). |
 | `env` | table | The environment `otok.run` starts processes with (section 5): `CC`, `CXX`, `AR`, `RANLIB`, `CFLAGS`, `CXXFLAGS`, `LDFLAGS`, `PATH`, … |
 
@@ -348,7 +349,8 @@ forces `-j <jobs>` without `MAKEFLAGS`. `otok.run` passes the environment as it 
 generators. `defines` are passed sorted by name, so the command line is the same on every run.
 
 Flags in CMake builds: the generated toolchain file sets `CMAKE_<LANG>_FLAGS_INIT` and the linker
-flags `CMAKE_{EXE,SHARED,MODULE}_LINKER_FLAGS_INIT` to `slice.toolchain.cflags`/`cxxflags`/`ldflags`
+flags `CMAKE_{EXE,SHARED,MODULE}_LINKER_FLAGS_INIT` to `slice.toolchain.cflags`/`cxxflags`/`ldflags` (and
+`CMAKE_STATIC_LINKER_FLAGS_INIT` to `arflags`, when there are any)
 (C and OBJC to `cflags`, CXX and OBJCXX to `cxxflags`, ASM to `cflags` without the flag of the C standard, so that
 Objective-C and assembly are compiled for the slice too: Mac Catalyst's `-target`) and sets every `CMAKE_<LANG>_FLAGS_<CONFIG>` to empty, so CMake adds no configuration flags of its own
 after otok's and the project's (`otok-toml.md` 4.3). `otok.cmake` runs without `CFLAGS`, `CXXFLAGS`
@@ -409,7 +411,8 @@ the toolset the target names for the slice (`darwin` for Apple slices, `clang` f
 for `darwin`, so libraries keep their symbols until the app is linked. It runs
 `b2 --user-config=<file> --ignore-site-config -j<slice.jobs> --build-dir=<slice.build>/b2
 --prefix=<slice.prefix> --stagedir=<slice.prefix> toolset=<toolset>-<version> variant=<release|debug>
-link=<static|shared> runtime-link=shared threading=multi <target properties> <args> <targets>`. `b2`
+link=<static|shared> runtime-link=shared threading=multi <target properties> archiveflags=<flag>… <args> <targets>`, an
+`archiveflags=` property for each of `slice.toolchain.arflags` (the options of `using` take none). `b2`
 has no jobserver, so its compiler command in `user-config.jam` is otok's launcher,
 `otok jobserver-exec --slot <slice.build>/otok-job.lock --auth <jobserver> -- <compiler>`: it runs the
 compiler once it holds the slot of the slice (the slice's own token: each slice always runs one) or a
@@ -427,7 +430,7 @@ slice makes `otok.b2` fail.
 
 Meson builds: the builder writes the slice's machine file, `meson.ini` in the work directory, with
 `[binaries]` (`c` and `cpp` from `slice.toolchain.cc`/`cxx`, also as `objc` and `objcpp` for Apple
-slices; `ar`, `strip`; `pkg-config` when the recipe declares it, `slice.toolchains["pkg-config"]`) and
+slices; `ar`, with `slice.toolchain.arflags` after it when there are any, `strip`; `pkg-config` when the recipe declares it, `slice.toolchains["pkg-config"]`) and
 `[built-in options]` (`c_args`, `cpp_args`, for Apple slices `objc_args` and `objcpp_args`, from
 `slice.toolchain.cflags`/`cxxflags`; `c_link_args`, `cpp_link_args` from `ldflags`, so meson takes no
 flags from the environment). For a cross-compiled slice, every Apple slice, it is a cross file: the

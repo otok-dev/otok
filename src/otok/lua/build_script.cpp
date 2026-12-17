@@ -243,6 +243,8 @@ void push_slice(lua_State* L, slice_context const& s)
     lua_setfield(L, -2, "cxxflags");
     push_strings(L, s.toolchain.ldflags);
     lua_setfield(L, -2, "ldflags");
+    push_strings(L, s.toolchain.arflags);
+    lua_setfield(L, -2, "arflags");
     push_strings(L, s.toolchain.driver_flags);
     lua_setfield(L, -2, "driver_flags");
     // what each configuration adds in a slice of both (build-lua-api.md 3.6); empty elsewhere

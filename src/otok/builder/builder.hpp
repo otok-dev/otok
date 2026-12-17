@@ -151,6 +151,7 @@ struct located_slice
     bool dev = false;                   // of otok.dev.toml, or depending on it: never pushed
     bool local_input = false;           // its source or recipe, or a dependency's, is a path of this machine
     bool licenses = false;              // the local entry has licenses/ (cache.md 7.1): it can be pushed
+    bool reproducible = true;           // toolchain_profile::reproducible: false, pushed only where absent and never compared
 };
 
 struct build_settings
@@ -347,9 +348,10 @@ private:
     std::optional<std::string> fetch_from_store(std::string const& key, std::filesystem::path const& entry, slice_spec const& spec,
         build_target& target, std::string const& label);
 
-    // Uploads a slice built here to the stores with `push`, as a task of its own (cache.md 12.3). With `if_missing`, a slice of
-    // the local cache: the stores are asked first, and the archive is made only for those that lack it.
-    void push_to_stores(std::string const& key, std::filesystem::path const& entry, bool local, std::string const& label, bool if_missing = false);
+    // Uploads a slice built here, or one of the local cache, to the stores with `push` that lack it, as a task of its own (cache.md
+    // 12.3): each store is asked first, and the archive is made only for those without it. A store given the slice meanwhile by
+    // another machine is told of only for a `reproducible` toolchain, whose bytes should be the same.
+    void push_to_stores(std::string const& key, std::filesystem::path const& entry, bool local, std::string const& label, bool reproducible);
 
     // Fetches the inputs of a package for building it, once (settings_.fetch).
     result<void> ensure_inputs(std::string const& package);

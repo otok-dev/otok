@@ -81,6 +81,10 @@ struct toolchain_profile
     // "-ffile-prefix-map=": the builder adds `<flag><work directory>=/otok` to the compiler flags, so no
     // absolute path of the build reaches the library; empty: the compiler has no such flag.
     std::string prefix_map_flag;
+    // The same inputs build the same bytes (cache.md 12.3). False: a slice of this toolchain that a store holds already is
+    // not pushed and not compared with the one built here, whose bytes differ anyway (cl and link of MSVC write time
+    // stamps and the paths of the build).
+    bool reproducible = true;
     // The compiler's flag for a standard of a language (otok-toml.md 5.1): C 11 → "-std=c11", C++ 23 → "-std=c++23"; absent: that
     // form. Empty: no flag, the compiler's default (MSVC has no C89 or C99 mode).
     std::function<std::string(language, int standard)> standard_flag;

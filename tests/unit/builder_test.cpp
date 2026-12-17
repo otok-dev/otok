@@ -133,6 +133,7 @@ struct fake_toolchain
     std::vector<std::string> unchecked;         // and its warnings: what it could not check
     std::vector<std::string> output_platforms;  // "<library>: <platforms>" of the packages output_problems is given
     std::vector<std::filesystem::path> read_paths;  // toolchain_profile::read_paths
+    bool reproducible = true;                   // toolchain_profile::reproducible
     // the builds of otok publish run at once, each with targets of its own over this one toolchain
     std::mutex mutex;
 };
@@ -171,6 +172,7 @@ public:
         if (spec.both) p.toolchain.configurations = {{"release", {{"-O2"}, {"-O2"}, {}}}, {"debug", {{"-O0"}, {"-O0"}, {}}}};
         p.cmake_toolchain = "# the fake toolchain\n";
         p.read_paths = t_.read_paths;
+        p.reproducible = t_.reproducible;
         return p;
     }
 
@@ -3579,6 +3581,43 @@ std::size_t files_in(std::filesystem::path const& dir)
     return n;
 }
 
+}
+
+// A toolchain that is not reproducible (cl of MSVC, cache.md 12.3): what a store has of its slices stays, no archive is made
+// and nothing compared, by a build or by otok cache push; a reproducible one is told of the difference
+TEST_F(builder_test, keeps_what_a_store_has_of_a_toolchain_not_reproducible)
+{
+    test::temp_dir store;
+    std::string const url = file_url(store.path());
+    env["OTOK_CONFIG"] = path_to_utf8(project.path() / "config.toml");
+    project.write("config.toml", "[[build-cache]]\nurl = \"" + url + "\"\npush = true\npush-local = true\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    ASSERT_EQ(files_in(store.path() / "ac"), 2u);
+    // the descriptors name other archives, which the store does not have: built on another machine
+    for (auto const& d : std::filesystem::directory_iterator{store.path() / "ac"}) {
+        std::string text = read_file(d.path()).value_or("?");
+        text.replace(text.find("archive = \"") + 11, 64, std::string(64, 'a'));
+        ASSERT_TRUE(write_file_atomic(d.path(), text));
+    }
+
+    toolchain.reproducible = false;
+    ASSERT_EQ(run({"cache", "push"}), 0) << err.str();
+    EXPECT_EQ(err.str().find("already with other contents"), std::string::npos) << err.str();
+    EXPECT_NE(out.str().find("pushed: 0, in the stores already: 2, not pushed: 0"), std::string::npos) << out.str();
+    ASSERT_EQ(run({"clean"}), 0) << err.str();
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_NE(err.str().find("built b 2.0"), std::string::npos) << err.str();
+    EXPECT_EQ(err.str().find("already with other contents"), std::string::npos) << err.str();
+    EXPECT_EQ(err.str().find("pushed b 2.0"), std::string::npos) << err.str();
+
+    // a reproducible one: a build keeps what the store has too (asked first, no archive made); otok cache push compares
+    toolchain.reproducible = true;
+    ASSERT_EQ(run({"clean"}), 0) << err.str();
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_EQ(err.str().find("already with other contents"), std::string::npos) << err.str();
+    ASSERT_EQ(run({"cache", "push"}), 0) << err.str();
+    EXPECT_NE(err.str().find("b 2.0 native-" + machine_arch() + " is in '" + url + "' already with other contents"), std::string::npos)
+        << err.str();
 }
 
 // A build cache shared by machines (cache.md 12, docs/PLAN.md decision 142): slices pushed after their build, taken from

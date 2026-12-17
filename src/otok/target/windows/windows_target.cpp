@@ -706,6 +706,8 @@ private:
     {
         slice_toolchain& t = p.toolchain;
         t.env["PKG_CONFIG_LIBDIR"] = "";  // only dependencies, nothing from the machine
+        // NASM's COFF objects without the time stamp, whoever runs it (OpenSSL's, FFmpeg's assembly; docs/PLAN.md decision 171)
+        t.env["NASMENV"] = "--reproducible";
         t.env["CC"] = t.cc;
         t.env["CXX"] = t.cxx;
         t.env["CFLAGS"] = joined_flags(t.cflags);
@@ -747,12 +749,24 @@ private:
         p.triple = names.triple;
         p.identity = {{"msvc", v.crt}, {"crt", v.crt}, {"windows-sdk", v.sdk}};
         p.description = v.description + " (MSVC " + v.crt + ", Windows SDK " + v.sdk + ")";
+        // reproducible objects (docs/PLAN.md decision 171): no time stamps (/Brepro), the work directory mapped (/pathmap, which
+        // asks for /experimental:deterministic, and the builder adds as -ffile-prefix-map), __DATE__ and __TIME__ fixed by it
+        // without its warning C5048, which /WX would make an error; lib.exe takes /Brepro on its command line alone (arflags).
+        // Not marked reproducible until the builds of nmake (OpenSSL's, its recipe) give it too.
+        p.reproducible = false;
+        p.prefix_map_flag = "/pathmap:";
         slice_toolchain& t = p.toolchain;
         t.cc = t.cxx = slashed(*cl);
         if (auto lib = find_program("lib", v.env, fs::current_path())) t.ar = slashed(*lib);
-        t.cflags = configuration_flags(debug);
+        t.cflags = {"/Brepro", "/experimental:deterministic", "/wd5048"};
+        std::vector<std::string> const configuration = configuration_flags(debug);
+        t.cflags.insert(t.cflags.end(), configuration.begin(), configuration.end());
         t.cxxflags = t.cflags;
         t.env = v.env;
+        // every link.exe reads _LINK_, whoever runs it (CMake, meson, nmake, b2, cl's own links): no time stamp, and the .pdb
+        // named without its directory in the PE file
+        t.env["_LINK_"] = "/Brepro /PDBALTPATH:%_PDB%";
+        t.arflags = {"/Brepro"};  // lib.exe reads no _LINK_: given by CMake, meson and b2 (build-lua-api.md 3.1)
         // cl /Zi and /FS write PDBs through mspdbsrv, one per user unless named: another otok's server sees that otok's
         // drive letters, P:\ its work directories, and cl failed with C1041 (docs/PLAN.md decision 114). One per otok
         // process, started in its job; not in the slice's key (the environment never is).

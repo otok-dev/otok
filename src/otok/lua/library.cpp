@@ -723,6 +723,9 @@ int otok_b2(lua_State* L)
         "toolset=" + toolset + "-" + e.slice.b2_version, std::string{"variant="} + (e.slice.configuration == "debug" ? "debug" : "release"),
         std::string{"link="} + (e.slice.linkage == "dynamic" ? "shared" : "static"), "runtime-link=shared", "threading=multi"};
     std::ranges::copy(e.slice.b2_properties, std::back_inserter(argv));
+    // the archiver's flags as a property: the options of `using` take no <archiveflags> (common.handle-options), the
+    // archive actions read the property
+    for (std::string const& f : e.slice.toolchain.arflags) argv.push_back("archiveflags=" + f);
     // not dll-path, which b2 normalizes as a path: linker flags, which it gives the shell as they are but
     // with backslashes turned into slashes, so the shell's single quotes keep the $ (build-lua-api.md 6.2)
     if (!e.slice.toolchain.rpath.empty()) argv.push_back("linkflags=-Wl,-rpath,'" + e.slice.toolchain.rpath + "'");

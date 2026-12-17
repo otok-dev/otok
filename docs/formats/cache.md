@@ -392,15 +392,24 @@ from the local cache or are built. `--no-build-cache` turns the stores off for o
 A store with `push = true` receives the slices this machine builds, each uploaded as soon as it is built while the
 others build; the command waits for its uploads before it ends. An upload:
 
-1. makes the archive (12.1) in `tmp/<process>/` and hashes it;
-2. writes `cas/<sha256>` when it is absent;
-3. writes `ac/<slice key>` when it is absent.
+1. reads `ac/<slice key>` of each store: a store that has it is left as it is (another machine built the slice meanwhile);
+2. makes the archive (12.1) in `tmp/<process>/` and hashes it, when a store lacks the slice;
+3. writes `cas/<sha256>` when it is absent;
+4. writes `ac/<slice key>` when it is absent.
 
 Each write happens only when the file is absent: over HTTP a `PUT` with `If-None-Match: *` (`412` is not an error:
 another machine pushed it), in a directory a file written under `<base>/tmp/` and renamed into place without
-replacing one. A descriptor already there naming another archive means that the slice's build is not reproducible:
+replacing one. A descriptor written meanwhile naming another archive means that the slice's build is not reproducible:
 a warning naming the key and both pushers; the first push stays. A failed upload is a warning, never a failure of the
-command.
+command. A build compares nothing with a store that had the slice before its upload began: `otok cache push`, which
+makes the archive of every slice, compares them (below), and `otok cache verify` is to rebuild them (`docs/PLAN.md`,
+open item 39).
+
+The slices of a toolchain whose builds are not reproducible are never compared: a store that has one keeps it, with no
+archive made and no warning, from a build and from `otok cache push`. Such a toolchain is `windows/msvc` today: its
+compiler, `link` and `lib` are given `/Brepro` and the work directory is mapped (`/pathmap`), which makes its CMake and
+meson builds byte for byte the same; but `lib` takes `/Brepro` on its command line alone (`slice.toolchain.arflags`,
+`build-lua-api.md` 3.1), which recipes running it or nmake themselves must pass on, and not all do yet.
 
 Not pushed, unless the store has `push-local = true`: a slice whose source or recipe is a path of this machine
 (`path:` or `local:` in its key, a recipe outside the cache), or one whose key names such a slice. Never pushed: dev

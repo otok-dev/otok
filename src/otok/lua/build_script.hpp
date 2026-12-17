@@ -29,6 +29,9 @@ struct slice_toolchain
     std::string install_name_tool;  // set where dynamic libraries need @rpath/ install names (macOS); empty: none
     std::string rpath;              // the RUNPATH entry of dynamic libraries: "$ORIGIN" on ELF hosts; empty: none
     std::vector<std::string> cflags, cxxflags, ldflags;
+    // the archiver's flags beside those of the build (build-lua-api.md 3.1): MSVC's lib /Brepro; given by CMake's
+    // CMAKE_STATIC_LINKER_FLAGS_INIT, meson's `ar` and b2's <archiveflags>
+    std::vector<std::string> arflags;
     // the flags that choose the machine the compiler builds for, part of its command (build-lua-api.md 3.1): "--target=…";
     // also the first of cflags, cxxflags and ldflags
     std::vector<std::string> driver_flags;
