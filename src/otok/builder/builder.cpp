@@ -43,7 +43,7 @@ namespace {
 
 // Bumped when the meaning of a key changes, or when otok changes what it gives builds (cache-key.md 2).
 constexpr char const* key_format = "1";
-constexpr char const* toolchain_profile_version = "13";  // 2: -DNDEBUG, /MD, -ffile-prefix-map; 3: /Z7, @rpath install names; 4: CMake MSVC settings; 5: $ORIGIN in RUNPATH; 6: --build of configure; 7: relocated .pc files; 8: the windows target's -fuse-ld, -Wno-register; 9: the native target's clean environment and CMake searches; 10: CMake's OBJC, OBJCXX and ASM flags; 11: the static archives inside dynamic slices hidden, -fPIC on Linux; 12: the GNU dialects of the C and C++ standards (-std=gnu11, -std=gnu++17); 13: reproducible MSVC builds (/Brepro, /pathmap, _LINK_)
+constexpr char const* toolchain_profile_version = "14";  // 2: -DNDEBUG, /MD, -ffile-prefix-map; 3: /Z7, @rpath install names; 4: CMake MSVC settings; 5: $ORIGIN in RUNPATH; 6: --build of configure; 7: relocated .pc files; 8: the windows target's -fuse-ld, -Wno-register; 9: the native target's clean environment and CMake searches; 10: CMake's OBJC, OBJCXX and ASM flags; 11: the static archives inside dynamic slices hidden, -fPIC on Linux; 12: the GNU dialects of the C and C++ standards (-std=gnu11, -std=gnu++17); 13: reproducible MSVC builds (/Brepro, /pathmap, _LINK_); 14: the system directories hidden but for the base programs (decision 176)
 
 // 1980-01-01, the earliest time zip archives can store (build-lua-api.md 5).
 constexpr char const* source_date_epoch = "315532800";
@@ -191,6 +191,16 @@ std::string failure_hint(fs::path const& log)
                    "the recipe's authors, whose build can copy the file instead";
         }
     }
+#ifndef _WIN32
+    // a program of the machine the build looked for, hidden from it (docs/PLAN.md decision 176)
+    if (auto const hidden = detail::hidden_programs_in_log(text, detail::system_directories()); !hidden.empty()) {
+        std::string names;
+        for (std::string const& name : hidden) names += (names.empty() ? "'" : ", '") + name + "'";
+        return "hint: the build looked for " + names + ", which this machine has but builds do not see: of its system directories "
+               "they see the base programs and the compiler's alone, the same on every machine (recipe-toml.md 13); a recipe declares "
+               "a program it runs in [toolchains], with the tool recipe that builds it ('default-recipe')";
+    }
+#endif
     return {};
 }
 
@@ -598,6 +608,131 @@ std::span<std::string const> detail::companion_programs(std::string_view toolcha
     auto const it = companions.find(toolchain);
     if (it == companions.end()) return {};
     return it->second;
+}
+
+std::span<std::string const> detail::base_programs()
+{
+    // what a POSIX build takes from the system: the shell and the utilities of POSIX and coreutils, the archivers, a few of
+    // the C library's and of macOS's; never what tool recipes build (perl, python, m4, make, bison…: decision 160's list) or
+    // a compiler (the target's, toolchain_profile::system_programs)
+    static std::vector<std::string> const names{"[", "arch", "ash", "awk", "base64", "basename", "bash", "bunzip2", "bzcat", "bzip2",
+        "cat", "chgrp", "chmod", "chown", "cksum", "cmp", "codesign", "comm", "cp", "cpio", "csplit", "cut", "dash", "date", "dd", "df",
+        "diff", "diff3", "dirname", "ditto", "du", "echo", "egrep", "env", "expand", "expr", "false", "fgrep", "find", "fmt", "fold",
+        "gawk", "getconf", "getopt", "grep", "gunzip", "gzip", "head", "hostname", "iconv", "id", "install", "join", "kill", "ldconfig",
+        "ldd", "ln", "locale", "logname", "ls", "lzcat", "lzma", "mawk", "md5", "md5sum", "mkdir", "mkfifo", "mktemp", "mv", "nawk",
+        "nice", "nl", "nohup", "nproc", "od", "paste", "patch", "plutil", "printenv", "printf", "pwd", "readlink", "realpath", "rm",
+        "rmdir", "sdiff", "sed", "seq", "sh", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "shasum", "sleep", "sort",
+        "split", "stat", "sum", "sw_vers", "sync", "sysctl", "tac", "tail", "tar", "tee", "test", "time", "timeout", "touch", "tr", "true",
+        "truncate", "tsort", "tty", "uname", "unexpand", "uniq", "unlink", "unlzma", "unxz", "wc", "which", "whoami", "xargs", "xcode-select",
+        "xcrun", "xz", "xzcat", "yes", "zcat"};
+    return names;
+}
+
+std::span<std::string const> detail::system_directories()
+{
+    static std::vector<std::string> const dirs{"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", "/usr/local/sbin"};
+    return dirs;
+}
+
+bool detail::program_named(std::string_view name, std::span<std::string const> names)
+{
+    return std::ranges::any_of(names, [name](std::string const& n) {
+        return n.ends_with('*') ? name.starts_with(std::string_view{n}.substr(0, n.size() - 1)) : name == n;
+    });
+}
+
+namespace {
+
+// A directory of PATH as a system directory names it: without the slashes at its end.
+std::string_view without_trailing_slashes(std::string_view dir)
+{
+    while (dir.size() > 1 && dir.back() == '/') dir.remove_suffix(1);
+    return dir;
+}
+
+bool is_executable_file(fs::path const& p)
+{
+    std::error_code ec;
+    auto const st = fs::status(p, ec);
+    return !ec && fs::is_regular_file(st)
+        && (st.permissions() & (fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec)) != fs::perms::none;
+}
+
+}  // namespace
+
+detail::visible_programs detail::hide_system_directories(std::string_view path, std::span<std::string const> system_dirs,
+    std::span<std::string const> allowed)
+{
+    visible_programs out;
+    std::set<std::string, std::less<>> found;  // the names of `allowed` a directory before has
+    std::string_view rest = path;
+    while (true) {
+        std::size_t const end = std::min(rest.find(':'), rest.size());
+        std::string_view const dir = without_trailing_slashes(rest.substr(0, end));
+        if (!dir.empty()) {
+            bool const system = std::ranges::find(system_dirs, dir) != system_dirs.end();
+            if (!system) out.path += (out.path.empty() ? "" : ":") + std::string{dir};
+            std::error_code ec;
+            for (auto it = fs::directory_iterator{path_from_utf8(dir), ec}; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+                std::string const name = path_to_utf8(it->path().filename());
+                if (found.contains(name) || !program_named(name, allowed) || !is_executable_file(it->path())) continue;
+                found.insert(name);
+                if (system) out.links.emplace(name, it->path());
+            }
+        }
+        if (end == rest.size()) break;
+        rest.remove_prefix(end + 1);
+    }
+    return out;
+}
+
+std::vector<std::string> detail::hidden_programs_in_log(std::string_view log, std::span<std::string const> system_dirs)
+{
+    std::vector<std::string> out;
+    auto const take = [&](std::string_view name) {
+        // the quotes of env and of Python's messages, ASCII or typographic
+        auto const strip = [&name](std::string_view q) {
+            if (name.starts_with(q)) name.remove_prefix(q.size());
+            if (name.ends_with(q)) name.remove_suffix(q.size());
+        };
+        while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) name.remove_prefix(1);
+        while (!name.empty() && (name.back() == ' ' || name.back() == '\r')) name.remove_suffix(1);
+        strip("'");
+        strip("\"");
+        if (name.starts_with("\xE2\x80\x98")) name.remove_prefix(3);  // ‘
+        if (name.ends_with("\xE2\x80\x99")) name.remove_suffix(3);    // ’
+        if (name.empty() || name.find_first_of("/ \t") != std::string_view::npos) return;
+        if (std::ranges::find(out, name) != out.end()) return;
+        for (std::string const& dir : system_dirs) {
+            if (is_executable_file(path_from_utf8(dir) / path_from_utf8(name))) {
+                out.emplace_back(name);
+                return;
+            }
+        }
+    };
+    std::size_t start = 0;
+    while (start < log.size()) {
+        std::size_t const stop = std::min(log.find('\n', start), log.size());
+        std::string_view line = log.substr(start, stop - start);
+        start = stop + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        // Python: "No such file or directory: 'bison'"
+        if (std::size_t const at = line.find("No such file or directory: "); at != std::string_view::npos) {
+            take(line.substr(at + 27));
+            continue;
+        }
+        // "sh: 1: bison: not found", "bash: bison: command not found", "env: 'python3': No such file or directory",
+        // "make: bison: No such file or directory": the part before the marker, after the last ": "
+        for (std::string_view const marker : {std::string_view{": command not found"}, std::string_view{": not found"},
+                 std::string_view{": No such file or directory"}}) {
+            if (!line.ends_with(marker)) continue;
+            std::string_view before = line.substr(0, line.size() - marker.size());
+            if (std::size_t const colon = before.rfind(": "); colon != std::string_view::npos) before.remove_prefix(colon + 2);
+            take(before);
+            break;
+        }
+    }
+    return out;
 }
 
 result<std::string> detail::write_result(build_output const& out, fs::path const& slice_prefix, bool virtual_paths)
@@ -2992,7 +3127,18 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         // runs perl and m4; meson runs ninja): first in PATH, a script for each toolchain of the slice, its program (by the
         // interpreter of a script, the make with the jobserver as it takes it: decision 159), and one for each program of
         // the machine that recipes take from tool recipes and the slice does not declare, which records the call and runs
-        // it (docs/PLAN.md decision 160)
+        // it (docs/PLAN.md decision 160). Of the system directories the build sees the base programs and the target's own
+        // alone, through links in <work>/bin; those directories leave PATH, so that what a build finds does not depend on
+        // what the machine has installed (decision 176)
+        std::map<std::string, fs::path> base_links;
+        {
+            std::vector<std::string> allowed{detail::base_programs().begin(), detail::base_programs().end()};
+            allowed.insert(allowed.end(), profile->system_programs.begin(), profile->system_programs.end());
+            std::erase_if(allowed, [&](std::string const& name) { return std::ranges::find(rec.unused_programs, name) != rec.unused_programs.end(); });
+            auto visible = detail::hide_system_directories(slice.toolchain.env["PATH"], detail::system_directories(), allowed);
+            slice.toolchain.env["PATH"] = std::move(visible.path);
+            base_links = std::move(visible.links);
+        }
         {
             std::map<std::string, detail::launcher_spec> launchers;
             auto const declare = [&](std::string const& name, fs::path const& program) {
@@ -3013,8 +3159,10 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
                     if (!launchers.contains(other)) declare(other, program);
                 }
             }
-            // those the recipe does not use: none, whatever the machine has (docs/PLAN.md decision 162)
+            // those the recipe does not use: none, whatever the machine has (docs/PLAN.md decision 162); a script only where
+            // the build would find one, a name hidden already left so (decision 176)
             for (std::string const& name : rec.unused_programs) {
+                if (!find_program(name, slice.toolchain.env, "/")) continue;
                 detail::launcher_spec l;
                 l.unused = name;
                 launchers.insert_or_assign(name, std::move(l));
@@ -3033,10 +3181,26 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
                     it->second.protocol = jobserver_client(path_to_utf8(it->second.program), slice.toolchain.env);
                 }
             }
-            if (!launchers.empty()) {
+            if (!launchers.empty() || !base_links.empty()) {
                 fs::path const dir = base / "bin";
                 fs::create_directories(dir, ec);
                 fs::remove(dir / undeclared_record, ec);
+                // what an earlier build of a kept work directory left (a dev slice): never a script written through a link
+                // into the system's directory
+                {
+                    std::vector<fs::path> stale;
+                    for (auto it = fs::directory_iterator{dir, ec}; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+                        std::error_code lec;
+                        if (it->is_symlink(lec) || !launchers.contains(path_to_utf8(it->path().filename()))) stale.push_back(it->path());
+                    }
+                    for (fs::path const& p : stale) fs::remove(p, ec);
+                }
+                for (auto const& [name, program] : base_links) {
+                    if (launchers.contains(name)) continue;
+                    fs::create_symlink(program, dir / path_from_utf8(name), ec);
+                    if (ec) return failed("cannot link '" + path_to_utf8(dir / path_from_utf8(name)) + "' to '" + path_to_utf8(program) + "': " + ec.message());
+                    launched.emplace(name, program);
+                }
                 for (auto const& [name, l] : launchers) {
                     fs::path const script = dir / path_from_utf8(name);
                     write_if_changed(script, detail::program_launcher(l));
@@ -3057,7 +3221,18 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             slice.target_tables = profile->target_tables;
             if (!profile->cmake_toolchain.empty()) {
                 slice.cmake_toolchain = base / "toolchain.cmake";
-                write_if_changed(slice.cmake_toolchain, profile->cmake_toolchain + cmake_flags(slice.toolchain));
+                std::string ignored;
+#ifndef _WIN32
+                // CMake's find_program looks in the bin of its system prefixes besides PATH: those of the machine hidden
+                // from the build there too, find_library and find_path left as they are (docs/PLAN.md decision 176)
+                std::vector<std::string> dirs{detail::system_directories().begin(), detail::system_directories().end()};
+                dirs.insert(dirs.end(), {"/opt/homebrew/bin", "/opt/homebrew/sbin", "/opt/local/bin", "/opt/local/sbin"});
+                ignored = "\n# The machine's programs hidden from find_program, as from PATH (build-lua-api.md 5).\n"
+                          "list(APPEND CMAKE_SYSTEM_IGNORE_PATH";
+                for (std::string const& d : dirs) ignored += " " + d;
+                ignored += ")\n";
+#endif
+                write_if_changed(slice.cmake_toolchain, profile->cmake_toolchain + ignored + cmake_flags(slice.toolchain));
             }
             slice.meson_file = base / "meson.ini";
             auto const pkg_config = slice.toolchains.find("pkg-config");

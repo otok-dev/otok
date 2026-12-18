@@ -799,12 +799,17 @@ A newer otok may add names without changing the API.
   name find it before anything of the machine. The helpers run the chosen programs and fail
   when the recipe does not declare what they run (`build-lua-api.md` 6.2). The versions found are
   part of the slice key (`cache-key.md` 3), so a new version of a tool rebuilds what it built.
-- **Undeclared.** A program of the machine that tool recipes build (perl, python, m4, bison, flex, nasm, make, cmake,
-  ninja, meson, pkg-config, autoconf and their kin), run by the build without being declared, is noted on macOS and
-  Linux (`build-lua-api.md` 5): a warning of `otok install`, an error of `otok publish` for the recipes it publishes.
-  Its version is in no key.
+- **Hidden.** Of the machine's system directories (`/usr/bin`, `/bin`…) a build sees the base programs (the shell,
+  the POSIX utilities, the archivers) and the target's compilers alone, on macOS and Linux (`build-lua-api.md` 5):
+  any other program there, bison, python3 or pkg-config, is found by no build, whether the machine has it or not. A
+  program the build needs is declared here, with the recipe that builds it.
+- **Undeclared.** A program that tool recipes build (perl, python, m4, bison, flex, nasm, make, cmake, ninja, meson,
+  pkg-config, autoconf and their kin) found in a directory of the target that builds see (Xcode's), run by the build
+  without being declared, is noted on macOS and Linux (`build-lua-api.md` 5): a warning of `otok install`, an error of
+  `otok publish` for the recipes it publishes. Its version is in no key.
 - **Not used.** `perl = false` says the build does not use the program: on macOS and Linux it finds none, whatever
-  the machine has (the name runs a script that fails as a program not found does, exit code 127), and nothing is noted.
+  the machine has (where the build would find the name, it runs a script that fails as a program not found does, exit
+  code 127), and nothing is noted.
   For the probes of configure scripts and build systems that look for a program the recipe's options leave unused
   (ffmpeg's `perl -v` for its documentation, meson's and autoconf's pkg-config without modules to find). Any program
   name, not only those of the table; not with `when`. Not a toolchain: no `slice.toolchains.<name>`, nothing in the key

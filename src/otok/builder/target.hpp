@@ -89,6 +89,11 @@ struct toolchain_profile
     // slice's PATH: never taken as programs of the machine the recipe should declare (docs/PLAN.md decision 160). Apple:
     // libtool, cctools' archiver of Xcode's toolchain, which is not GNU libtool.
     std::vector<std::string> own_programs;
+    // On macOS and Linux, the toolchain's programs in the system directories (/usr/bin…), which builds see beside the base
+    // programs while the rest of those directories is hidden (docs/PLAN.md decision 176): the compilers and binutils of
+    // `linux/gcc` and `linux/clang` installed by the system's packages. A name ending in `*` stands for every name it starts
+    // (`gcc-*`: `gcc-ar-14`).
+    std::vector<std::string> system_programs;
     // The compiler's flag for a standard of a language (otok-toml.md 5.1): C 11 → "-std=c11", C++ 23 → "-std=c++23"; absent: that
     // form. Empty: no flag, the compiler's default (MSVC has no C89 or C99 mode).
     std::function<std::string(language, int standard)> standard_flag;

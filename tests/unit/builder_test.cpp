@@ -2573,6 +2573,92 @@ TEST_F(builder_test, tells_of_programs_of_the_machine_a_build_runs_undeclared)
     EXPECT_NE(err.str().find("does not declare in [toolchains]: libtool ('"), std::string::npos) << err.str();
 }
 
+namespace {
+
+void write_program(std::filesystem::path const& file, std::filesystem::perms perms = std::filesystem::perms::owner_all)
+{
+    std::filesystem::create_directories(file.parent_path());
+    std::ofstream{file, std::ios::binary} << "#!/bin/sh\nexit 0\n";
+    std::filesystem::permissions(file, perms);
+}
+
+}  // namespace
+
+// docs/PLAN.md decision 176: the system directories leave PATH, the programs of `allowed` there become links
+TEST(builder, hides_the_system_directories)
+{
+    test::temp_dir dir;
+    std::string const sys = path_to_utf8(dir.path() / "sys");
+    std::string const sbin = path_to_utf8(dir.path() / "sbin");
+    std::string const own = path_to_utf8(dir.path() / "own");
+    std::string const later = path_to_utf8(dir.path() / "later");
+    write_program(dir.path() / "sys" / "sed");
+    write_program(dir.path() / "sys" / "gcc-ar-14");
+    write_program(dir.path() / "sys" / "bison");                                                    // not allowed
+    write_program(dir.path() / "sys" / "tar", std::filesystem::perms::owner_read);                 // not executable
+    write_program(dir.path() / "sbin" / "tar");                                                     // the first executable one
+    write_program(dir.path() / "sbin" / "sed");                                                     // after sys's
+    write_program(dir.path() / "own" / "grep");                                                     // a directory that stays, first
+    write_program(dir.path() / "sbin" / "grep");
+    write_program(dir.path() / "later" / "sh");
+    std::vector<std::string> const system_dirs{sys, sbin};
+    std::vector<std::string> const allowed{"sed", "grep", "tar", "sh", "gcc-*"};
+    auto const visible = detail::hide_system_directories(own + ":" + sys + "/:" + sbin + "::" + later, system_dirs, allowed);
+    EXPECT_EQ(visible.path, own + ":" + later);
+    std::map<std::string, std::filesystem::path> const links{
+        {"gcc-ar-14", std::filesystem::path{sys} / "gcc-ar-14"}, {"sed", std::filesystem::path{sys} / "sed"}, {"tar", std::filesystem::path{sbin} / "tar"}};
+    EXPECT_EQ(visible.links, links);
+    EXPECT_TRUE(detail::program_named("gcc-nm", allowed));
+    EXPECT_FALSE(detail::program_named("gcc", allowed));
+    EXPECT_FALSE(detail::program_named("seds", allowed));
+}
+
+TEST(builder, finds_hidden_programs_in_a_log)
+{
+    test::temp_dir dir;
+    write_program(dir.path() / "bin" / "bison");
+    write_program(dir.path() / "bin" / "python3");
+    write_program(dir.path() / "bin" / "flex");
+    write_program(dir.path() / "bin" / "m4");
+    write_program(dir.path() / "bin" / "perl");
+    std::vector<std::string> const system_dirs{path_to_utf8(dir.path() / "bin")};
+    std::string const log = "checking for bison... no\n"
+                            "/bin/sh: 1: bison: not found\r\n"
+                            "bash: line 3: flex: command not found\n"
+                            "env: 'python3': No such file or directory\n"
+                            "make[2]: m4: No such file or directory\n"
+                            "FileNotFoundError: [Errno 2] No such file or directory: 'perl'\n"
+                            "sh: 1: doxygen: not found\n"                      // not on the machine
+                            "cc1: fatal error: x.h: No such file or directory\n"
+                            "sh: 1: bison: not found\n";
+    EXPECT_EQ(detail::hidden_programs_in_log(log, system_dirs), (std::vector<std::string>{"bison", "flex", "python3", "m4", "perl"}));
+}
+
+// a program of the system directories that is no base program is found by no build, whatever the machine has; a failed
+// build looking for one is told why (docs/PLAN.md decision 176)
+TEST_F(builder_test, hides_the_programs_of_the_system_directories)
+{
+    std::string hidden;
+    for (char const* name : {"perl", "python3", "git", "cmake", "make"}) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(std::filesystem::path{"/usr/bin"} / name, ec)) {
+            hidden = name;
+            break;
+        }
+    }
+    if (hidden.empty()) GTEST_SKIP() << "none of the programs looked for is in /usr/bin";
+    toolchain.env = {{"PATH", "/usr/bin:/bin"}};
+    write_recipe("b", "2.0", build_lua("b", "    otok.run{ 'sh', '-c', 'true' }\n    assert(not pcall(otok.run, { '" + hidden + "', '--version' }))\n"),
+        options_of_b);
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_EQ(err.str().find("ran programs of this machine"), std::string::npos) << err.str();
+
+    write_recipe("b", "2.0", build_lua("b", "    otok.run{ 'sh', '-c', '" + hidden + " --version' }\n"), options_of_b);
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("hint: the build looked for '" + hidden + "', which this machine has but builds do not see"), std::string::npos)
+        << err.str();
+}
+
 #endif
 
 #ifdef __linux__

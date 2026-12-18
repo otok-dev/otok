@@ -271,6 +271,32 @@ std::span<std::string const> companion_programs(std::string_view toolchain);
 // pkg-config, python3 of python, gm4 of m4.
 std::span<std::string const> program_aliases(std::string_view toolchain);
 
+// The programs of the machine's system directories every build sees (docs/PLAN.md decision 176): the shell, the POSIX
+// utilities, coreutils, the archivers and the like, by name; a name ending in `*` stands for every name it starts.
+std::span<std::string const> base_programs();
+
+// The directories of the machine's own programs that builds see only the base programs and the target's of (decision 176):
+// /usr/bin, /bin, /usr/sbin, /sbin, /usr/local/bin, /usr/local/sbin.
+std::span<std::string const> system_directories();
+
+// Whether a program's name is one of `names` (a name ending in `*` stands for every name it starts).
+bool program_named(std::string_view name, std::span<std::string const> names);
+
+// A PATH without the system directories (decision 176): `path` without the directories of `system_dirs`, and, for each name
+// of `allowed` that a system directory holds, the program a lookup through the whole of `path` finds (the first of the
+// directories), which goes into `<work>/bin` as a link. A name found first in a directory that stays is left to it.
+struct visible_programs
+{
+    std::string path;
+    std::map<std::string, std::filesystem::path> links;
+};
+visible_programs hide_system_directories(std::string_view path, std::span<std::string const> system_dirs,
+    std::span<std::string const> allowed);
+
+// The programs a failed build's log says were not found (`sh: 1: bison: not found`, `bison: command not found`, `env:
+// 'python3': No such file or directory`) that a directory of `system_dirs` holds: hidden from the build (decision 176).
+std::vector<std::string> hidden_programs_in_log(std::string_view log, std::span<std::string const> system_dirs);
+
 // Writes back, in the text files under `root`, the path of each script of `launchers_dir` that a build recorded (Qt's
 // PKG_CONFIG_EXECUTABLE in qmodule.pri) as the path of the program it runs, `programs` by the script's name: what the files
 // held before the scripts (decision 163). Scripts of other names, binaries and symbolic links are left as they are.

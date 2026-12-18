@@ -258,29 +258,56 @@ addition; it is built for the tool slice. `tools` is therefore reserved and cann
 `otok.run` and the helpers start programs directly, never through a shell.
 
 - **Environment.** Not the user's environment: `slice.toolchain.env`, which contains the toolchain
-  variables, `PATH` made of system directories, the directories of declared toolchains
+  variables, `PATH` made of the target's directories (below), the directories of declared toolchains
   (`recipe-toml.md` 13) and `deps.tools.*.bin`, `HOME` (and `USERPROFILE`) and `TMPDIR` (and `TEMP`, `TMP`) pointing into the work directory,
   `LANG=C`, `SOURCE_DATE_EPOCH` and, on Apple, `ZERO_AR_DATE=1` for reproducible archives.
-  `MAKEFLAGS` carries the jobserver. On macOS and Linux the directory `<work>/bin` comes first in `PATH`, for the
-  programs that the build's own tools run by name (GCC's `lto-wrapper` runs make for an LTO link, configure runs perl
-  and m4, meson runs ninja): a script for each declared toolchain, for the programs a toolchain installs beside its own
+  `MAKEFLAGS` carries the jobserver.
+- **Programs of the machine.** What a build finds of the machine's programs depends on otok and the build environment,
+  never on what the machine has installed. On macOS and Linux the system directories `/usr/bin`, `/bin`, `/usr/sbin`,
+  `/sbin`, `/usr/local/bin` and `/usr/local/sbin` are not in `PATH`. The build sees, as links in `<work>/bin`, the
+  programs there of these names alone, the base programs:
+  `[`, `arch`, `ash`, `awk`, `base64`, `basename`, `bash`, `bunzip2`, `bzcat`, `bzip2`, `cat`, `chgrp`, `chmod`, `chown`,
+  `cksum`, `cmp`, `codesign`, `comm`, `cp`, `cpio`, `csplit`, `cut`, `dash`, `date`, `dd`, `df`, `diff`, `diff3`, `dirname`,
+  `ditto`, `du`, `echo`, `egrep`, `env`, `expand`, `expr`, `false`, `fgrep`, `find`, `fmt`, `fold`, `gawk`, `getconf`,
+  `getopt`, `grep`, `gunzip`, `gzip`, `head`, `hostname`, `iconv`, `id`, `install`, `join`, `kill`, `ldconfig`, `ldd`, `ln`,
+  `locale`, `logname`, `ls`, `lzcat`, `lzma`, `mawk`, `md5`, `md5sum`, `mkdir`, `mkfifo`, `mktemp`, `mv`, `nawk`, `nice`,
+  `nl`, `nohup`, `nproc`, `od`, `paste`, `patch`, `plutil`, `printenv`, `printf`, `pwd`, `readlink`, `realpath`, `rm`,
+  `rmdir`, `sdiff`, `sed`, `seq`, `sh`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum`, `shasum`, `sleep`,
+  `sort`, `split`, `stat`, `sum`, `sw_vers`, `sync`, `sysctl`, `tac`, `tail`, `tar`, `tee`, `test`, `time`, `timeout`,
+  `touch`, `tr`, `true`, `truncate`, `tsort`, `tty`, `uname`, `unexpand`, `uniq`, `unlink`, `unlzma`, `unxz`, `wc`, `which`,
+  `whoami`, `xargs`, `xcode-select`, `xcrun`, `xz`, `xzcat`, `yes`, `zcat`;
+  and the target's programs installed there: in `linux` the compilers and binutils (`gcc`, `g++`, `clang`, `as`, `ld`,
+  `ar`, `nm`, `objcopy`…, with their versioned and prefixed names, `gcc-ar-14`, `llvm-ar-21`, `x86_64-linux-gnu-ld`).
+  Anything else there (bison, flex, perl, python3, pkg-config, cmake) is not found, on any machine; a program the
+  build needs comes from a tool recipe, declared in `[toolchains]` (`recipe-toml.md` 13). The CMake toolchain files
+  add those directories and `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/opt/local/bin`, `/opt/local/sbin` to
+  `CMAKE_SYSTEM_IGNORE_PATH`, which hides them from `find_program` and leaves `find_library` and `find_path` as they
+  are. The other directories of the target stay whole: Xcode's, the NDK's, LLVM's, those of a compiler installed
+  elsewhere; they come with the build environment and are the same on every machine that has it. A program run by its
+  absolute path is not hidden. A failed build whose log says that a program a system directory holds was not found
+  gets a hint naming it. Not on Windows (below).
+- **Scripts of `<work>/bin`.** On macOS and Linux the directory `<work>/bin` comes first in `PATH`, with the links of
+  the base programs and, for the programs that the build's own tools run by name (GCC's `lto-wrapper` runs make for an
+  LTO link, configure runs perl and m4, meson runs ninja), a script for each declared toolchain, for the programs a toolchain installs beside its own
   under the names below (`ctest` and `cpack` beside `cmake`) and for the other names of its program (`gmake` of `make`,
   `pkgconf` of `pkg-config`, `python3` of `python`, `gm4` of `m4`), running the chosen program
-  (a script by its interpreter); and one for each program of the machine among those tool recipes build that the
-  slice does not declare, `aclocal`, `autoconf`, `autoheader`, `autom4te`, `automake`, `autoreconf`, `bison`,
+  (a script by its interpreter); and one for each program among those tool recipes build that the slice does not
+  declare and a directory of the target that stays in `PATH` has (Xcode's `python3`, `bison`, `m4`), `aclocal`, `autoconf`, `autoheader`, `autom4te`, `automake`, `autoreconf`, `bison`,
   `cmake`, `cpack`, `ctest`, `flex`, `gm4`, `gmake`, `gperf`, `lex`, `libtool`, `libtoolize`, `m4`, `make`, `meson`,
   `nasm`, `ninja`, `perl`, `pkg-config`, `pkgconf`, `python`, `python3`, `yacc`, `yasm`, which records the call and
   runs that program; otok names those the build ran (`recipe-toml.md` 13). A name that is a program of the target's own
 toolchain there is left out: on Apple `libtool`, the archiver of Xcode's toolchain (b2's `darwin` toolset makes static
 libraries with it), which is not GNU libtool. A name the recipe gives as `false` in
-  `[toolchains]` runs a script that fails as a program not found does. A make, declared or not, gets the jobserver
+  `[toolchains]` that the build would find otherwise (a base program, or in a directory that stays) runs a script that
+  fails as a program not found does; one hidden already gets none. A make, declared or not, gets the jobserver
   as it takes it: before one older than 4.4 its script opens the fifo of `MAKEFLAGS` as descriptors 3 and 4 (6.2), and
   `MAKE` names the script `make`. A path of these scripts that the build writes into the files it installs (Qt keeps
   the pkg-config it found in `mkspecs/qmodule.pri`) is the path of the program the script runs again before the checks
   of 8, in every text file of the prefix and of the tree. Python gets none of the user's modules: `PYTHONNOUSERSITE=1`, and no
   `PYTHONPATH` or `PYTHONHOME`, which an environment captured from the user's (Visual Studio's on Windows) would
   bring. The targets that build for the machine's own system start from nothing of the user's too: in `linux` the
-  `PATH` is the directories of its compilers, then `/usr/bin:/bin:/usr/sbin:/sbin`; in `windows/msvc` and
+  `PATH` is the directories of its compilers, then `/usr/bin:/bin:/usr/sbin:/sbin`, those of them that are system
+  directories hidden as above; in `windows/msvc` and
   `windows/clang-cl` the environment `vcvarsall.bat` makes from Windows' own variables, unless otok runs in a Visual
   Studio developer prompt, whose environment is the user's choice of Visual Studio and is taken as it is. `PKG_CONFIG_LIBDIR` is empty in every
   target, so pkg-config finds the dependencies (through `PKG_CONFIG_PATH`, 6.2) and nothing installed on the machine,

@@ -182,6 +182,13 @@ public:
         p.identity[slice.environment.compiler] = d.version;
         p.description = d.version;
         p.prefix_map_flag = "-ffile-prefix-map=";
+        // the compilers and binutils the system's packages install in /usr/bin, which builds see while the rest of it is
+        // hidden (build-lua-api.md 5, docs/PLAN.md decision 176): GCC and Clang run as and ld by name, CMake looks for
+        // gcc-ar-<version> and llvm-ar-<version> for an LTO build
+        p.system_programs = {"addr2line", "ar", "as", "c++", "c++filt", "cc", "clang", "clang++", "clang-*", "clang++-*", "cpp", "cpp-*",
+            "dwp", "elfedit", "g++", "g++-*", "gcc", "gcc-*", "gcov", "gcov-*", "gold", "gprof", "ld", "ld.bfd", "ld.gold", "ld.lld",
+            "ld.lld-*", "lld", "lld-*", "llvm-*", "lto-dump*", "nm", "objcopy", "objdump", "ranlib", "readelf", "size", "strings", "strip",
+            d.triple + "-*"};
         slice_toolchain& t = p.toolchain;
         t.cc = d.cc;
         t.cxx = d.cxx;
