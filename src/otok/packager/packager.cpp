@@ -95,6 +95,31 @@ std::vector<library_ref> libraries_on(std::string const& library, build_target c
     return refs;
 }
 
+// The libraries of a dependency built for `target` that its dependents' products hold (otok-toml.md 4, recipe-toml.md 11.2):
+// those a product of the dependency whose `when` holds holds without holding a product of an `alternatives` group (through
+// `depends` too), and those no such product holds at all. The libraries only alternatives hold are left to the consumer, who
+// links one of them.
+std::vector<library_ref> dependency_libraries(resolved_package const& dp, std::size_t configuration, build_target const& target,
+    std::span<built_package const> built)
+{
+    recipe const& rec = *dp.chosen.recipe;
+    std::set<std::string> listed, kept;
+    for (product const& prod : rec.products) {
+        if (prod.when && !condition_holds(*prod.when, dp.configurations[configuration].options, target.info().name, "")) continue;
+        std::vector<product const*> const held = rec.held_products(prod);
+        bool const alternative = std::ranges::any_of(held, [](product const* h) { return !h->alternatives.empty(); });
+        for (product const* h : held) {
+            for (std::string const& library : h->libraries) {
+                listed.insert(library);
+                if (!alternative) kept.insert(library);
+            }
+        }
+    }
+    std::vector<library_ref> refs = libraries_on(dp.library, target, built);
+    std::erase_if(refs, [&](library_ref const& l) { return listed.contains(l.name) && !kept.contains(l.name); });
+    return refs;
+}
+
 void append_unique(std::vector<library_ref>& to, std::vector<library_ref> const& from)
 {
     for (library_ref const& l : from) {
@@ -144,10 +169,11 @@ bool dependency_holds(recipe_dependency const& d, resolved_package const& of, st
 }
 
 // The products of a package whose `when` holds, each with the libraries it holds (otok-toml.md 4): its
-// own, those of the products it depends on, and every library of the recipe's dependencies built for
-// the target whose `when` holds, transitively; and so the products of headers only among them
-// (recipe-toml.md 11.1). A static library reached only through a dynamic one (the package itself among them) is
-// inside that dynamic library: the products hold its headers, not its code (otok-toml.md 5, docs/PLAN.md decision 136).
+// own, those of the products it depends on, and the libraries of the recipe's dependencies built for
+// the target whose `when` holds, transitively, but those only alternatives hold (`dependency_libraries`, recipe-toml.md
+// 11.2); and so the products of headers only among them (recipe-toml.md 11.1). A static library reached only through a
+// dynamic one (the package itself among them) is inside that dynamic library: the products hold its headers, not its code
+// (otok-toml.md 5, docs/PLAN.md decision 136).
 result<std::vector<output_product>> products_on(resolved_package const& p, std::size_t configuration, build_target const& target,
     resolution const& r, std::span<built_package const> built)
 {
@@ -155,6 +181,7 @@ result<std::vector<output_product>> products_on(resolved_package const& p, std::
     merged_options const& options = p.configurations[configuration].options;
 
     std::vector<library_ref> dependencies, dependency_headers, hidden;
+    std::vector<std::string> code_packages;
     // a library is visited once with its code and once without: a path of static libraries alone may reach it after
     // a path through a dynamic one did
     std::set<std::pair<std::string, bool>> seen;
@@ -165,7 +192,8 @@ result<std::vector<output_product>> products_on(resolved_package const& p, std::
             bool const dynamic = linkage_on(d.library, target, built) == "dynamic";
             bool const code = dynamic || !inside_dynamic;
             if (!seen.insert({d.library, code}).second) continue;
-            append_unique(code ? dependencies : hidden, libraries_on(d.library, target, built));
+            append_unique(code ? dependencies : hidden, dependency_libraries(*dp, configuration, target, built));
+            if (code && std::ranges::find(code_packages, d.library) == code_packages.end()) code_packages.push_back(d.library);
             for (product const& prod : dp->chosen.recipe->products) {
                 if (!prod.headers_only()) continue;
                 if (prod.when && !condition_holds(*prod.when, dp->configurations[configuration].options, target.info().name, "")) continue;
@@ -196,6 +224,7 @@ result<std::vector<output_product>> products_on(resolved_package const& p, std::
         if (auto ok = expand(expand, prod); !ok) return std::unexpected{ok.error()};
         append_unique(o.libraries, dependencies);
         o.hidden_libraries = hidden;
+        o.code_packages = code_packages;
         append_unique(o.header_products, dependency_headers);
         // `linkage` of a define's `when`: the library's on this target (recipe-toml.md 9.1)
         std::string const linkage = linkage_on(p.library, target, built);
@@ -665,13 +694,15 @@ static_copies check_static_copies(std::span<packaged const* const> packages)
 std::set<std::string> hidden_packages(std::span<packaged const* const> packages)
 {
     // the products' libraries are closed over the dependencies holding their code, so the roots' products name every
-    // library that exists
+    // library that exists; a dependency whose libraries only alternatives hold exists too, for the consumer links one of
+    // them (recipe-toml.md 11.2)
     std::set<std::string> exists, inside;
     for (packaged const* p : packages) {
         if (!p->direct && p->linkage != "dynamic" && !p->libraries.empty()) continue;
         exists.insert(p->library);
         for (output_product const& o : p->products) {
             for (library_ref const& l : o.libraries) exists.insert(l.package);
+            exists.insert(o.code_packages.begin(), o.code_packages.end());
         }
     }
     for (packaged const* p : packages) inside.insert(p->static_inside.begin(), p->static_inside.end());

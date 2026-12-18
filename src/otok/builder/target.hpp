@@ -161,6 +161,9 @@ struct output_product
     // static libraries of dependencies inside a dynamic library it holds (its own or a dependency's): it holds their headers,
     // not their code (otok-toml.md 5, docs/PLAN.md decision 136); never also in `libraries`
     std::vector<library_ref> hidden_libraries{};
+    // the dependencies whose code it holds (their packages): those of `libraries`, and those whose libraries only alternatives
+    // hold (recipe-toml.md 11.2), which the consumer links one of itself
+    std::vector<std::string> code_packages{};
 };
 
 // An option value as wrappers see it (recipe-toml.md 8.2): `OTOK_OPTION_TLS_OPENSSL`, a condition of

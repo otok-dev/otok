@@ -1976,6 +1976,29 @@ TEST_F(builder_test, products_hold_the_dependencies_whose_condition_holds)
     EXPECT_EQ(toolchain.products, (std::vector<std::string>{"a.P: a/a b/b"}));
 }
 
+// a dependent's products leave out the libraries only alternatives hold (recipe-toml.md 11.2, docs/PLAN.md decision 174)
+TEST_F(builder_test, products_leave_out_the_alternatives_of_dependencies)
+{
+    // b: P holds b and common, X and Y exclude each other (X with common too), Z holds X, free is in no product
+    std::string lua = "function build(slice, options, deps)\n    local libraries = {}\n";
+    for (std::string const name : {"b", "common", "x", "y", "z", "free"}) {
+        lua += "    otok.write(slice.prefix .. '/lib/lib" + name + ".a', '!<arch>\\n')\n    libraries['" + name + "'] = slice.prefix .. '/lib/lib" + name + ".a'\n";
+    }
+    lua += "    otok.write(slice.prefix .. '/include/b.h', 'int b;\\n')\n    return { libraries = libraries, headers = slice.prefix .. '/include' }\nend\n";
+    std::string const products = "[[product]]\nname = \"X\"\nlibraries = [\"x\", \"common\"]\nheaders = false\nalternatives = \"g\"\n"
+                                 "[[product]]\nname = \"Y\"\nlibraries = [\"y\"]\nheaders = false\nalternatives = \"g\"\n"
+                                 "[[product]]\nname = \"Z\"\nlibraries = [\"z\"]\nheaders = false\ndepends = [\"X\"]\n";
+    write_recipe("b", "2.0", lua, options_of_b + products);
+    std::string text = read_file(project.path() / "recipes" / "b" / "recipe.toml").value_or("?");
+    std::string const own = "libraries = [\"b\"]\n";
+    text.replace(text.find(own), own.size(), "libraries = [\"b\", \"common\"]\n");
+    project.write("recipes/b/recipe.toml", text);
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    std::ranges::sort(toolchain.products);
+    EXPECT_EQ(toolchain.products, (std::vector<std::string>{"a.P: a/a b/b b/common b/free", "b.P: b/b b/common", "b.X: b/x b/common",
+                                      "b.Y: b/y", "b.Z: b/z b/x b/common"}));
+}
+
 // a static library inside a dynamic one: its products hold its headers, not its code (otok-toml.md 5, docs/PLAN.md decision 136)
 TEST_F(builder_test, products_of_a_dynamic_library_hold_the_headers_of_static_ones_inside)
 {
@@ -2300,6 +2323,10 @@ TEST(static_copies, hidden_packages_are_inside_dynamic_libraries_alone)
     // held by an existing static library's products: it exists
     s.products[0].libraries.push_back({"d", "d"});
     EXPECT_EQ(hidden_packages(packages), (std::set<std::string>{"b"}));
+    // its code reached by s's products, its libraries alternatives left to the consumer (docs/PLAN.md decision 174): it exists
+    s.products[0].code_packages.push_back("b");
+    EXPECT_TRUE(hidden_packages(packages).empty());
+    s.products[0].code_packages.clear();
     // a dynamic one exists anyway
     b.linkage = "dynamic";
     EXPECT_TRUE(hidden_packages(packages).empty());

@@ -593,6 +593,10 @@ alternatives = "stacktrace"
   image. A library both hold (Boost.Test's variants and `exception`) is not compared with itself.
 - A group is named by at least two products of the recipe, and no product holds two products of one group through
   `depends`.
+- The products of a dependent recipe do not hold the libraries that only such products hold, themselves or through
+  `depends` (`otok-toml.md` 4): the products of a library depending on Boost hold none of Boost.Test's
+  variants. The consumer links the alternative it wants itself: it names its product, or Boost's auto-linking on
+  Windows picks it.
 - Nothing prevents a consumer from linking two of them; the linker then reports the symbols defined twice, or takes
   one definition for every caller.
 

@@ -172,11 +172,14 @@ The output is one SwiftPM package: `<output>/Package.swift` and, per library,
   it, with the recipe's option values as `swiftSettings` and `cSettings` defines (`recipe-toml.md` 8.2).
   The products hold it.
 - `Package.swift` declares a `binaryTarget` per library output name and a `library` product per `[[product]]` whose `when` holds. A product's targets are its
-  libraries, those of the products it `depends` on, and every library of the recipe's dependencies
-  (transitively) but the code of the static libraries a dynamic one holds a copy of (5), whose headers it holds (4.10),
-  with the shims above: a binary target cannot declare dependencies, and SwiftPM links a target once however
-  many products hold it. Product names, module names and the names of all targets (binary targets,
-  shims, wrappers) must be unique in the package; a clash names both recipes.
+  libraries, those of the products it `depends` on, and the libraries of the recipe's dependencies (transitively) but the
+  code of the static libraries a dynamic one holds a copy of (5), whose headers it holds (4.10), with the shims above. Of a
+  dependency it holds the libraries that a product of the dependency (whose `when` holds) holds without holding a product of
+  an `alternatives` group, itself or through `depends`, and the libraries none of its products holds: the libraries only
+  alternatives hold (`recipe-toml.md` 11.2) are in no product of a dependent, and the consumer links the alternative it
+  wants itself, by naming its product or, on Windows, by auto-linking. A product lists them all, as a binary target cannot
+  declare dependencies, and SwiftPM links a target once however many products hold it. Product names, module names and
+  the names of all targets (binary targets, shims, wrappers) must be unique in the package; a clash names both recipes.
 - The files `build` returned as `data` (`build-lua-api.md` 8) are in `Packages/<library>/data/`, as they are,
   outside the XCFrameworks and not declared in `Package.swift`: the consumer decides how they reach the
   product, as a resource of the app or packed with its other resources. With `bundle-data` (6) `data/` is
@@ -849,7 +852,8 @@ resolved to a second copy.
 
 A static library whose code reaches the consumer only inside dynamic libraries does not exist for the consumer: not in
 `[deps]` (or there with `link = false`, below), and held with its code by no product of a library that does (one in `[deps]`, a dynamic one, or one such a
-product holds). Its directory in the output keeps its headers, which the products of the dynamic libraries holding it
+product holds; a product holds the code of a dependency also when it leaves the dependency's libraries to the consumer as
+alternatives, 4). Its directory in the output keeps its headers, which the products of the dynamic libraries holding it
 point to, and its licenses (4.2), its code being in the product; it has no libraries (4.1, 4.7, 4.8: no `lib/`, `bin/`
 or `debug/`; on Apple no XCFramework of its archive, only `<library>_<output name>_headers.xcframework`, 4.10), no
 products, no `otok::` targets (4.11), nothing in `Package.swift` but the binary targets of its headers, and no CMake
