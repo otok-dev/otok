@@ -194,6 +194,17 @@ std::string failure_hint(fs::path const& log)
     return {};
 }
 
+// What the 32-bit programs of a build miss, for a warning or a failed build's hint; empty: there were none.
+std::string text_of_32_bit(std::vector<std::string> const& programs)
+{
+    if (programs.empty()) return {};
+    std::string names;
+    for (std::string const& p : programs) names += (names.empty() ? "" : ", ") + p;
+    return "32-bit programs ran in this build (" + names + "): otok-sandbox.dll is 64-bit and does not reach them, so what "
+           "they start does not see the drive letters of the build's paths, and in the sandbox they lack the help it gives "
+           "its programs; a build that can take the 64-bit tools of its toolchain should";
+}
+
 std::string timestamp()
 {
     std::time_t const now = std::time(nullptr);
@@ -456,6 +467,26 @@ std::map<std::string, std::string> read_key(fs::path const& file)
 // ---- result.toml: what build returned, relative to the entry's prefix
 
 }  // namespace
+
+std::vector<std::string> detail::programs_32_bit(fs::path const& sandbox_log)
+{
+    std::vector<std::string> out;
+    std::string const text = read_file(sandbox_log).value_or("");
+    constexpr std::string_view marker = " started-32-bit ";
+    for (std::size_t at = text.find(marker); at != std::string::npos; at = text.find(marker, at + 1)) {
+        std::size_t const start = at + marker.size();
+        std::size_t end = text.find('\n', start);
+        if (end == std::string::npos) end = text.size();
+        std::string_view line = std::string_view{text}.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        // the status after the path, which may hold spaces
+        if (std::size_t const space = line.rfind(' '); space != std::string_view::npos) line = line.substr(0, space);
+        std::string_view name = line;
+        if (std::size_t const slash = name.find_last_of("\\/"); slash != std::string_view::npos) name.remove_prefix(slash + 1);
+        if (!name.empty() && std::ranges::find(out, name) == out.end()) out.emplace_back(name);
+    }
+    return out;
+}
 
 void detail::restore_launched_programs(fs::path const& root, fs::path const& launchers_dir, std::map<std::string, fs::path> const& programs)
 {
@@ -2650,6 +2681,9 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             // the tail was just shown as it came
             if (!tail.empty() && !shown_log) message += "\nthe end of the log:\n" + tail;
             failed_hint = failure_hint(log);
+            if (std::string const wow = text_of_32_bit(detail::programs_32_bit(base / "sandbox.log")); !wow.empty()) {
+                failed_hint += (failed_hint.empty() ? "" : "\n") + ("hint: " + wow);
+            }
             if (!failed_hint.empty()) message += "\n" + failed_hint;
             // a dev slice's work directory stays as the failure left it
             message += keep_failure(cache_, work, log, text, work_name, settings_.keep_build_dirs && !dev, !dev, &failed_log);
@@ -3115,6 +3149,13 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         if (!built) return failed(built.error().message);
         show_stage("checks");
         for (std::string const& w : built->warnings) say("warning: " + label + " " + slice_label(spec) + ": " + w);
+        // after a build that passed, with `-v`: harmless ones run in many (b2's msvc.jam runs the 32-bit vswhere.exe of the
+        // Visual Studio Installer); a failed build's hint names them always
+        if (settings_.verbosity >= 1) {
+            if (std::string const wow = text_of_32_bit(detail::programs_32_bit(base / "sandbox.log")); !wow.empty()) {
+                say(label + " " + slice_label(spec) + ": " + wow);
+            }
+        }
         // the headers slice serves products of headers only (recipe-toml.md 11.3)
         if (headers && !built->libraries.empty()) return failed("the headers slice returned libraries (build-lua-api.md 3.5)");
         // a recipe of a tree returns its tree, and only it does (recipe-toml.md 3.2)

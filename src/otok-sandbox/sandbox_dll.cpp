@@ -40,8 +40,9 @@
 //      exception inside; LLVM's handler of exceptions takes it for a crash. A process without a package has no broker.
 //  20. symbolic links on a virtual drive, which CreateSymbolicLinkW of Windows 24H2 and newer refuses, made with
 //      FSCTL_SET_REPARSE_POINT.
-// The DLL passes itself and the payload (otok/core/sandbox_windows.hpp) to every child through CreateProcessW/A. Without a
-// container in the payload (sandbox = false) it does 14, 15 and 20 alone.
+// The DLL passes itself and the payload (otok/core/sandbox_windows.hpp) to every child through CreateProcessW/A; a 32-bit
+// child runs without it, noted in sandbox.log (docs/PLAN.md decision 173). Without a container in the payload
+// (sandbox = false) it does 14, 15 and 20 alone.
 
 #include <windows.h>
 #include <winioctl.h>
@@ -93,10 +94,11 @@ std::wstring_view name_of(POBJECT_ATTRIBUTES oa)
     return oa ? view(oa->ObjectName) : std::wstring_view();
 }
 
-void write_log(std::wstring_view what, std::wstring_view name, NTSTATUS status)
+// A line of sandbox.log. At most 1000 lines per process count; one not `counted` is written whatever came before it.
+void write_log(std::wstring_view what, std::wstring_view name, NTSTATUS status, bool counted = true)
 {
     static LONG lines = 0;
-    if (!the_payload.log[0] || in_log || InterlockedIncrement(&lines) > 1000) return;
+    if (!the_payload.log[0] || in_log || (counted && InterlockedIncrement(&lines) > 1000)) return;
     in_log = true;
     HANDLE const file = ::CreateFileW(the_payload.log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -766,10 +768,28 @@ std::wstring intended_environment(LPVOID environment, DWORD flags)
     return out;
 }
 
-template <class StartupInfoEx, class StartupInfo, class Char, class Create, class Real>
+// A child of 32 bits, which this 64-bit DLL cannot be loaded into: it runs without the hooks (the device map is still set on
+// it, but not on what it starts, which then sees no virtual drive). Noted in sandbox.log whatever came before, for the
+// builder to tell (docs/PLAN.md decision 173). Detours' own way, a 32-bit rundll32 loading the DLL (DetourProcessViaHelper),
+// is not taken: it needs a 32-bit build of the DLL, and without one it failed the start (no WINDIR in the environment) or
+// let the child run unnoticed (rundll32 exits with 0 when it cannot load the DLL).
+bool started_32_bit(HANDLE process)
+{
+    USHORT process_machine = IMAGE_FILE_MACHINE_UNKNOWN;
+    USHORT native_machine = IMAGE_FILE_MACHINE_UNKNOWN;
+    if (!::IsWow64Process2(process, &process_machine, &native_machine) || process_machine == IMAGE_FILE_MACHINE_UNKNOWN) return false;
+    std::wstring image(32768, L'\0');
+    DWORD size = static_cast<DWORD>(image.size());
+    if (!::QueryFullProcessImageNameW(process, 0, image.data(), &size)) size = 0;
+    image.resize(size);
+    write_log(L"started-32-bit", image.empty() ? L"?" : image, 0, false);
+    return true;
+}
+
+template <class StartupInfoEx, class StartupInfo, class Char, class Real>
 BOOL create_process(Char const* application, Char* command_line, LPSECURITY_ATTRIBUTES process_attributes,
     LPSECURITY_ATTRIBUTES thread_attributes, BOOL inherit, DWORD flags, LPVOID environment, Char const* directory,
-    StartupInfo* startup, LPPROCESS_INFORMATION pi, Create create_with_dll, Real real)
+    StartupInfo* startup, LPPROCESS_INFORMATION pi, Real real)
 {
     if (is_telemetry(application, command_line)) {
         ::SetLastError(ERROR_ACCESS_DENIED);
@@ -790,9 +810,19 @@ BOOL create_process(Char const* application, Char* command_line, LPSECURITY_ATTR
     // LOCALAPPDATA, without which CreateProcess refuses a container process (the child's DLL removes it again)
     std::wstring const intended = intended_environment(environment, flags);
     std::wstring given = with_variable(intended.c_str(), L"LOCALAPPDATA", L"C:\\");
-    if (!create_with_dll(application, command_line, process_attributes, thread_attributes, inherit,
-            flags | extra | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, given.data(), directory, startup, pi, dll_path, real))
+    // what DetourCreateProcessWithDllEx does, but for a 32-bit child (started_32_bit)
+    if (!real(application, command_line, process_attributes, thread_attributes, inherit,
+            flags | extra | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, given.data(), directory, startup, pi))
         return FALSE;
+    LPCSTR dll = dll_path;
+    if (!started_32_bit(pi->hProcess) && !::DetourUpdateProcessWithDll(pi->hProcess, &dll, 1)) {
+        DWORD const error = ::GetLastError();
+        ::TerminateProcess(pi->hProcess, ~0u);
+        ::CloseHandle(pi->hProcess);
+        ::CloseHandle(pi->hThread);
+        ::SetLastError(error);
+        return FALSE;
+    }
     after_create(flags, pi, intended.c_str());
     return TRUE;
 }
@@ -802,7 +832,7 @@ BOOL WINAPI hook_create_process_w(LPCWSTR application, LPWSTR command_line, LPSE
     LPSTARTUPINFOW startup, LPPROCESS_INFORMATION pi)
 {
     return create_process<STARTUPINFOEXW>(application, command_line, process_attributes, thread_attributes, inherit, flags,
-        environment, directory, startup, pi, &::DetourCreateProcessWithDllExW, real_create_process_w);
+        environment, directory, startup, pi, real_create_process_w);
 }
 
 BOOL WINAPI hook_create_process_a(LPCSTR application, LPSTR command_line, LPSECURITY_ATTRIBUTES process_attributes,
@@ -810,7 +840,7 @@ BOOL WINAPI hook_create_process_a(LPCSTR application, LPSTR command_line, LPSECU
     LPSTARTUPINFOA startup, LPPROCESS_INFORMATION pi)
 {
     return create_process<STARTUPINFOEXA>(application, command_line, process_attributes, thread_attributes, inherit, flags,
-        environment, directory, startup, pi, &::DetourCreateProcessWithDllExA, real_create_process_a);
+        environment, directory, startup, pi, real_create_process_a);
 }
 
 // --- ALPC ------------------------------------------------------------------------------------------------------------

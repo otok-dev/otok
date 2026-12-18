@@ -393,6 +393,13 @@ end
                   " <compiler>\"\\\"C:/VS/bin/cl.exe\\\"\""),
         std::string::npos)
         << msvc_config;
+    // the setup of every architecture is a script setting nothing: the slice's environment is vcvarsall's already
+    std::filesystem::path const setup = base / "build" / "otok-msvc-setup.bat";
+    EXPECT_TRUE(std::filesystem::is_regular_file(setup));
+    std::string const setup_jam = "\"" + jam_escaped(path_to_utf8(std::filesystem::path{setup}.make_preferred())) + "\"";
+    for (char const* cpu : {"amd64", "i386", "arm", "arm64"}) {
+        EXPECT_NE(msvc_config.find(std::string{"\n      <setup-"} + cpu + ">" + setup_jam), std::string::npos) << msvc_config;
+    }
     EXPECT_EQ(specs[0].argv[3], "-j4");
     slice.b2_toolset = "darwin";
     slice.toolchain.cxx = "/usr/bin/clang++";

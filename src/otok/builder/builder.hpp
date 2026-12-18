@@ -277,6 +277,10 @@ std::span<std::string const> program_aliases(std::string_view toolchain);
 void restore_launched_programs(std::filesystem::path const& root, std::filesystem::path const& launchers_dir,
     std::map<std::string, std::filesystem::path> const& programs);
 
+// The 32-bit programs a build started, by file name and once each, from the lines otok-sandbox.dll writes into `sandbox_log`
+// ("<pid> <parent> started-32-bit <path of the program> <status>", docs/PLAN.md decision 173); none without the file.
+std::vector<std::string> programs_32_bit(std::filesystem::path const& sandbox_log);
+
 }  // namespace detail
 
 class builder

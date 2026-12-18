@@ -409,8 +409,11 @@ its settings):
 the toolset the target names for the slice (`darwin` for Apple slices, `clang` for Android slices, `gcc` or
 `clang` for `linux` by the compiler, `msvc` in `windows/msvc`), `slice.toolchain.cflags` as `<cflags>` and
 `<asmflags>` (Boost.Context's assembly needs the target flags too), `cxxflags` as `<cxxflags>`,
-`ldflags` as `<linkflags>`, the archiver and `ranlib` for `gcc` and `clang`, and an empty `<striper>`
-for `darwin`, so libraries keep their symbols until the app is linked. It runs
+`ldflags` as `<linkflags>`, the archiver and `ranlib` for `gcc` and `clang`, an empty `<striper>`
+for `darwin`, so libraries keep their symbols until the app is linked, and for `msvc` a script that sets nothing,
+`slice.build/otok-msvc-setup.bat`, as `<setup-amd64>`, `<setup-i386>`, `<setup-arm>` and `<setup-arm64>`: the
+slice's environment is the toolchain's for the machine and the slice's architecture already, where `msvc.jam` would
+call a vcvars script of its own choice (for `arm64` slices on an x64 machine, the 32-bit tools of `HostX86`). It runs
 `b2 --user-config=<file> --ignore-site-config -j<slice.jobs> --build-dir=<slice.build>/b2
 --prefix=<slice.prefix> --stagedir=<slice.prefix> toolset=<toolset>-<version> variant=<release|debug>
 link=<static|shared> runtime-link=shared threading=multi <target properties> archiveflags=<flag>… <args> <targets>`, an

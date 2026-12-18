@@ -2454,6 +2454,21 @@ TEST(builder, writes_back_the_programs_of_recorded_launchers)
     EXPECT_EQ(read_file(dir.path() / "prefix/lib/blob").value_or(""), (std::string{"/w/work/bin/python3\0", 20}));
 }
 
+// the 32-bit programs of sandbox.log, by file name, once each, paths with spaces; refusals and a missing log give none
+TEST(builder, reads_the_32_bit_programs_of_the_sandbox_log)
+{
+    test::temp_dir dir;
+    dir.write("sandbox.log",
+        "584 cmd.exe denied-open access=0x100001 \\??\\C:\\ 0xc0000022\r\n"
+        "584 cmd.exe started-32-bit C:\\Program Files (x86)\\VS\\bin\\HostX86\\ARM64\\lib.exe 0x00000000\r\n"
+        "590 cmd.exe started-32-bit C:\\Program Files (x86)\\VS\\bin\\HostX86\\ARM64\\lib.exe 0x00000000\r\n"
+        "591 b2.exe started-32-bit C:\\Program Files (x86)\\VS\\bin\\HostX86\\ARM64\\rc.exe 0x00000000\n");
+    EXPECT_EQ(detail::programs_32_bit(dir.path() / "sandbox.log"), (std::vector<std::string>{"lib.exe", "rc.exe"}));
+    dir.write("refusals.log", "584 cmd.exe denied-open access=0x100001 \\??\\C:\\ 0xc0000022\r\n");
+    EXPECT_TRUE(detail::programs_32_bit(dir.path() / "refusals.log").empty());
+    EXPECT_TRUE(detail::programs_32_bit(dir.path() / "missing.log").empty());
+}
+
 #ifndef _WIN32
 
 // the script run: an older make gets the fifo as descriptors 3 and 4 and MAKEFLAGS as it takes them

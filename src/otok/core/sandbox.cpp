@@ -23,6 +23,7 @@
 #include <detours/detours.h>
 
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -890,10 +891,26 @@ result<void> detail::create_sandboxed_process([[maybe_unused]] sandbox_launch co
         if (!desktop.empty()) extended.StartupInfo.lpDesktop = desktop.data();
     }
     auto const pi = static_cast<PROCESS_INFORMATION*>(information);
-    if (!::DetourCreateProcessWithDllExW(program.c_str(), command_line.data(), nullptr, nullptr, TRUE,
+    // as DetourCreateProcessWithDllEx, but a 32-bit program runs without the DLL, noted in the log as the DLL notes the
+    // 32-bit children it starts (docs/PLAN.md decision 173)
+    if (!::CreateProcessW(program.c_str(), command_line.data(), nullptr, nullptr, TRUE,
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED, given.data(), cwd.c_str(),
-            &extended.StartupInfo, pi, dll.c_str(), nullptr)) {
+            &extended.StartupInfo, pi)) {
         return fail("cannot start '" + path_to_utf8(program) + "' in the sandbox: " + windows_error(::GetLastError()));
+    }
+    USHORT process_machine = IMAGE_FILE_MACHINE_UNKNOWN;
+    USHORT native_machine = IMAGE_FILE_MACHINE_UNKNOWN;
+    if (::IsWow64Process2(pi->hProcess, &process_machine, &native_machine) && process_machine != IMAGE_FILE_MACHINE_UNKNOWN) {
+        if (!launch.log.empty()) {
+            std::ofstream log{launch.log, std::ios::binary | std::ios::app};
+            log << pi->dwProcessId << " otok.exe started-32-bit " << path_to_utf8(program) << " 0x00000000\r\n";
+        }
+    } else if (LPCSTR name = dll.c_str(); !::DetourUpdateProcessWithDll(pi->hProcess, &name, 1)) {
+        DWORD const error = ::GetLastError();
+        ::TerminateProcess(pi->hProcess, 1);
+        ::CloseHandle(pi->hThread);
+        ::CloseHandle(pi->hProcess);
+        return fail("cannot start '" + path_to_utf8(program) + "' in the sandbox: " + windows_error(error));
     }
     if (auto ok = give_payload(launch, sid.sid, pi->hProcess, intended.c_str()); !ok) {
         ::TerminateProcess(pi->hProcess, 1);

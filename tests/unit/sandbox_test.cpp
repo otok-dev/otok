@@ -246,6 +246,19 @@ TEST(sandbox, confines_processes)
     EXPECT_EQ(run({path_to_utf8(child), "semaphore", auth}), "opened\n");
     // what the container was refused (the escape, the secret, the profile) is noted in the work directory
     EXPECT_TRUE(std::filesystem::exists(root / "work" / "sandbox.log"));
+    // a 32-bit program, which the DLL cannot be loaded into, runs without it and is noted there too, started by a program of
+    // the build or by otok (decision 173); 64-bit ones are not noted
+    std::string const log_before = read_file(root / "work" / "sandbox.log").value_or("");
+    EXPECT_EQ(log_before.find("started-32-bit"), std::string::npos);
+    std::filesystem::path const wow_cmd = "C:\\Windows\\SysWOW64\\cmd.exe";
+    if (std::filesystem::exists(wow_cmd)) {
+        EXPECT_EQ(run({"cmd.exe", "/d", "/c", path_to_utf8(wow_cmd) + " /d /c echo 32"}), "32\r\n");
+        std::string log = read_file(root / "work" / "sandbox.log").value_or("");
+        EXPECT_NE(log.find(" cmd.exe started-32-bit C:\\Windows\\SysWOW64\\cmd.exe 0x00000000\r\n"), std::string::npos) << log;
+        EXPECT_EQ(run({path_to_utf8(wow_cmd), "/d", "/c", "echo 32"}), "32\r\n");
+        log = read_file(root / "work" / "sandbox.log").value_or("");
+        EXPECT_NE(log.find(" otok.exe started-32-bit C:\\Windows\\SysWOW64\\cmd.exe 0x00000000\r\n"), std::string::npos) << log;
+    }
 }
 
 // docs/PLAN.md decision 109: what the container cannot read, as the kernel decides, and the command that opens it.
