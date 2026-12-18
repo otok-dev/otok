@@ -4046,6 +4046,16 @@ int run_publish(parsed_command const& cmd, command_context& ctx)
             for (publish_build const& b : builds) ctx.err << "  " << b.number << b.text << "\n";
         }
 
+        // the cache readable to the AppContainer before the builds write into it at once: the first grant rewrites the ACL of
+        // the whole cache, and what another build unpacks meanwhile can keep none (docs/PLAN.md decision 172)
+        if (config->sandbox && !cmd.flag("no-sandbox")) {
+            host_sandbox const host = find_host_sandbox({{"PATH", ctx.env("PATH").value_or("")}});
+            sandbox_spec spec;
+            std::error_code canonical_ec;
+            std::filesystem::path const root = std::filesystem::canonical(cache->root(), canonical_ec);  // as the builders give it
+            if (!canonical_ec) spec.readable.push_back(root);
+            if (auto ok = grant_sandbox_access(host, spec); !ok) return error(ok.error().message);
+        }
         // all at once (docs/PLAN.md decision 60), with the jobs of one jobserver and one display; one after another
         // with -vv, whose output would interleave
         job_broker broker{config->jobs, cache->tmp()};

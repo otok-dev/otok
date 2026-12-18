@@ -561,7 +561,11 @@ result<void> grant_sandbox_access([[maybe_unused]] host_sandbox const& host, [[m
         // remembered by the real directory: a virtual drive's letter is another directory once it is given again
         fs::path const real = virtual_drives::to_real(path);
         if (done.contains({real, access})) return {};
-        if (auto ok = grant(sid.sid, path, access, required); !ok) return ok;
+        // one that failed is tried again by the next slice (docs/PLAN.md decision 172); a path not required fails nothing
+        if (auto ok = grant(sid.sid, path, access, true); !ok) {
+            if (required) return ok;
+            return {};
+        }
         done.insert({real, access});
         return {};
     };

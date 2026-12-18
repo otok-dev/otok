@@ -277,6 +277,36 @@ TEST(sandbox, tells_what_the_container_cannot_read)
     EXPECT_TRUE(elsewhere->empty());
 }
 
+// docs/PLAN.md decision 172: a slice entry unpacked elsewhere and moved into the cache after the grant of its root keeps the
+// ACL it had (a rename does not inherit anew), unreadable to the container, as a slice from a store unpacked while the first
+// grant rewrote the cache; granted again as an entry a slice reads, it and what it holds are readable.
+TEST(sandbox, opens_an_entry_moved_in_after_the_grant)
+{
+    host_sandbox const host = find_host_sandbox({});
+    ASSERT_EQ(host.kind, host_sandbox::mechanism::appcontainer) << host.why_not;
+    test::temp_dir dir;
+    dir.write("cache/builds/made.txt", "made\n");
+    dir.write("staging/entry/prefix/bin/tool.exe", "tool\n");
+    std::filesystem::path const root = std::filesystem::canonical(dir.path());
+    std::filesystem::path const cache = root / "cache";
+    sandbox_spec spec;
+    spec.readable = {cache};
+    ASSERT_TRUE(grant_sandbox_access(host, spec));
+    std::filesystem::path const entry = cache / "builds" / "entry";
+    std::filesystem::rename(root / "staging" / "entry", entry);
+    std::filesystem::path const tool = entry / "prefix" / "bin" / "tool.exe";
+    auto const before = sandbox_unreadable(host, {cache / "builds" / "made.txt", entry, tool});
+    ASSERT_TRUE(before) << before.error().message;
+    EXPECT_EQ(*before, (std::vector<std::filesystem::path>{entry, tool}));
+
+    sandbox_spec reads;
+    reads.readable = {cache, entry};
+    ASSERT_TRUE(grant_sandbox_access(host, reads));
+    auto const after = sandbox_unreadable(host, {entry, entry / "prefix", tool});
+    ASSERT_TRUE(after) << after.error().message;
+    EXPECT_TRUE(after->empty());
+}
+
 // What the container's processes cost the kernel at their exit: measured, and small on a healthy machine (the bad state
 // of decision 103 costs ~20 ms each).
 TEST(sandbox, measures_the_cost_of_exits)

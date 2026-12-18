@@ -1136,6 +1136,7 @@ std::expected<std::vector<built_package>, std::vector<error>> builder::build_all
         if (drive) drives_.push_back(builds_drive_ = *drive);
         else say("warning: the paths of the builds are not shortened: " + drive.error().message);
     }
+    if (auto ok = grant_cache_to_sandbox(); !ok) return failed(ok.error().message);
     // the environment this machine builds each target of the project in (otok-toml.md 4.9)
     std::map<std::string, build_environment, std::less<>> environments;
     for (target_settings const& ts : m_.targets) {
@@ -1708,7 +1709,7 @@ void builder::say(std::string const& line)
 }
 
 result<std::vector<std::string>> builder::sandbox_command_of(fs::path const& work, fs::path const& recipe_dir, std::vector<fs::path> const& read_paths,
-    fs::path const& jobserver_fifo) const
+    std::vector<fs::path> const& cache_entries, fs::path const& jobserver_fifo) const
 {
     // the kernel compares resolved paths
     auto const resolved = resolved_path;
@@ -1745,9 +1746,26 @@ result<std::vector<std::string>> builder::sandbox_command_of(fs::path const& wor
             if (launcher && p == *launcher) return false;
             return !root || !is_within(p, *root);
         });
+        // the entries it reads, which hold the cache root's entry by inheritance unless they were unpacked while it was
+        // written (by an earlier otok, or beside another otok process making the first grant), docs/PLAN.md decision 172
+        for (fs::path const& e : cache_entries) {
+            if (auto r = resolved(e); r && root && is_within(*r, *root)) granted.readable.push_back(*r);
+        }
         if (auto ok = grant_sandbox_access(settings_.sandbox, granted); !ok) return std::unexpected{ok.error()};
     }
     return sandbox_command(settings_.sandbox, spec, file);
+}
+
+result<void> builder::grant_cache_to_sandbox() const
+{
+    if (settings_.isolation != build_isolation::sandbox || settings_.sandbox.kind != host_sandbox::mechanism::appcontainer) return {};
+    std::error_code ec;
+    fs::create_directories(long_path(cache_.root()), ec);
+    auto const root = resolved_path(cache_.root());
+    if (!root) return {};
+    sandbox_spec spec;
+    spec.readable.push_back(*root);
+    return grant_sandbox_access(settings_.sandbox, spec);
 }
 
 result<void> builder::check_sandbox_reads(std::vector<std::pair<fs::path, std::string>> const& needed)
@@ -2435,6 +2453,9 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
     if (auto ok = ensure_inputs(package_key(p.id, tool)); !ok) return fail(label + ": " + ok.error().message);
 
     slice_context slice;
+    // the entries of the cache it reads, each checked readable to the AppContainer (docs/PLAN.md decision 172)
+    std::vector<fs::path> used_entries;
+    if (tools) used_entries.push_back(tools->entry);
     for (recipe_dependency const& d : rec.dependencies) {
         if (building_tools) break;  // the tool slice has only the tool dependencies
         if (d.when && !condition_holds(*d.when, options, os, platform)) continue;
@@ -2450,6 +2471,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
                 built_slice const* dep = find_built(dp, false, &one);
                 if (dep_failure) return std::unexpected{*dep_failure};
                 if (!dep || !dp) return fail(label + ": its dependency '" + d.library + "' was not built for " + slice_label(one));
+                used_entries.push_back(dep->entry);
                 slice_dependency of = dependency_of(*dep, *dp, c);
                 if (std::string_view{configuration} == "release") both_of = of;
                 both_of.configurations.emplace(configuration, std::make_shared<slice_dependency const>(std::move(of)));
@@ -2460,6 +2482,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         built_slice const* dep = find_built(dp, tool);
         if (dep_failure) return std::unexpected{*dep_failure};
         if (!dep || !dp) return fail(label + ": its dependency '" + d.library + "' was not built for " + slice_label(spec));
+        used_entries.push_back(dep->entry);
         slice.deps.emplace(d.library, dependency_of(*dep, *dp, c));
     }
     // the programs of toolchains their recipes built (recipe-toml.md 13.1, 13.2): name → program; scripts among them → their interpreter
@@ -2473,6 +2496,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         built_slice const* dep = find_built(dp, true);
         if (dep_failure) return std::unexpected{*dep_failure};
         if (!dep || !dp) return fail(label + ": its tool dependency '" + p.tool_edges[i] + "' was not built");
+        used_entries.push_back(dep->entry);
         if (d.programs.empty()) {
             slice.tool_deps.emplace(dp->library, dependency_of(*dep, *dp, c));
             continue;
@@ -3029,7 +3053,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         }
         slice.log = log;
         if (settings_.isolation == build_isolation::sandbox) {
-            auto const command = sandbox_command_of(base, slice.recipe, read_paths, lease->server().fifo());
+            auto const command = sandbox_command_of(base, slice.recipe, read_paths, used_entries, lease->server().fifo());
             if (!command) return failed(command.error().message);
             std::shared_ptr<sandbox_launch const> launch;
             if (settings_.sandbox.kind == host_sandbox::mechanism::appcontainer) {

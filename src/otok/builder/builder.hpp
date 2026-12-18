@@ -384,9 +384,17 @@ private:
     void say(std::string const& line);
 
     // What runs the processes of a slice in the sandbox, before their argv (docs/PLAN.md decisions 28, 73); on macOS with
-    // `<work>/sandbox.sb` written.
+    // `<work>/sandbox.sb` written. `cache_entries`, the slice entries the slice reads, are each made readable to the
+    // AppContainer on Windows when they are not (docs/PLAN.md decision 172); elsewhere the cache is readable already.
     result<std::vector<std::string>> sandbox_command_of(std::filesystem::path const& work, std::filesystem::path const& recipe_dir,
-        std::vector<std::filesystem::path> const& read_paths, std::filesystem::path const& jobserver_fifo) const;
+        std::vector<std::filesystem::path> const& read_paths, std::vector<std::filesystem::path> const& cache_entries,
+        std::filesystem::path const& jobserver_fifo) const;
+
+    // Windows, in the AppContainer: the cache readable to it before this builder writes anything into it (docs/PLAN.md
+    // decision 172). The inheritable entry on the cache root rewrites the ACL of all that is below it, a walk of seconds on a
+    // full cache; an entry unpacked into tmp/ meanwhile and moved into builds/ behind the walk kept none. Once per process
+    // (grant_sandbox_access). Elsewhere nothing.
+    result<void> grant_cache_to_sandbox() const;
 
     // Windows, in the AppContainer: fails, naming each path the container cannot read and the command that lets it, when
     // some of `needed` (a path and what needs it, "the toolchain of 'android' (…)") outside the cache is not readable to
