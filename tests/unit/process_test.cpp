@@ -18,6 +18,10 @@
 #include "otok/core/process.hpp"
 #include "test_util.hpp"
 
+#ifndef _WIN32
+#   include <sys/resource.h>
+#endif
+
 using namespace otok;
 
 namespace {
@@ -358,5 +362,40 @@ TEST(process, passes_a_jobserver_fifo_as_descriptors)
 
     spec.jobserver_fifo = dir.path() / "none";
     EXPECT_EQ(run_process(spec).error().message.find("cannot open the jobserver fifo '"), 0u);
+}
+#endif
+
+#ifndef _WIN32
+// docs/PLAN.md decision 177: the soft limit raised to open_file_limit, or to the hard limit below it; never lowered
+TEST(process, raises_the_limit_of_open_files)
+{
+    struct rlimit original{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &original), 0);
+    struct restore
+    {
+        struct rlimit limit;
+        ~restore() { ::setrlimit(RLIMIT_NOFILE, &limit); }
+    } const restored{original};
+    rlim_t const wanted = static_cast<rlim_t>(open_file_limit);
+    rlim_t const reachable = original.rlim_max != RLIM_INFINITY && original.rlim_max < wanted ? original.rlim_max : wanted;
+    if (reachable <= 256) GTEST_SKIP() << "the hard limit is too low to try";
+    struct rlimit low = original;
+    low.rlim_cur = 256;
+    ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &low), 0);
+    raise_open_file_limit();
+    struct rlimit now{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &now), 0);
+    EXPECT_EQ(now.rlim_cur, reachable);
+    EXPECT_EQ(now.rlim_max, original.rlim_max);
+
+    // a higher soft limit stays
+    if (original.rlim_max == RLIM_INFINITY || original.rlim_max > wanted + 100) {
+        struct rlimit high = original;
+        high.rlim_cur = wanted + 100;
+        ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &high), 0);
+        raise_open_file_limit();
+        ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &now), 0);
+        EXPECT_EQ(now.rlim_cur, wanted + 100);
+    }
 }
 #endif

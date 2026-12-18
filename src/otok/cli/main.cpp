@@ -77,6 +77,8 @@ int jobserver_exec(std::vector<std::string> const& args)
 int run(std::vector<std::string> const& args)
 {
     if (!args.empty() && args[0] == "jobserver-exec") return jobserver_exec(args);
+    // the builds of `otok publish` at once open more than macOS gives a shell of ssh (docs/PLAN.md decision 177)
+    otok::raise_open_file_limit();
     otok::use_utf8_console();
     // whole lines: a reader of both pipes (Gradle) would get a line of one inside a line of the other, written piece
     // by piece to the unbuffered standard error

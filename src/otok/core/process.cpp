@@ -23,6 +23,7 @@
 #   include <fcntl.h>
 #   include <signal.h>
 #   include <spawn.h>
+#   include <sys/resource.h>
 #   include <sys/wait.h>
 #   include <unistd.h>
 #endif
@@ -611,6 +612,19 @@ std::filesystem::path current_executable()
 #else
     auto const resolved = std::filesystem::read_symlink("/proc/self/exe", ec);
     return ec ? std::filesystem::path{} : resolved;
+#endif
+}
+
+void raise_open_file_limit()
+{
+#ifndef _WIN32
+    struct rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return;
+    rlim_t wanted = static_cast<rlim_t>(open_file_limit);
+    if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < wanted) wanted = limit.rlim_max;
+    if (wanted <= limit.rlim_cur) return;
+    limit.rlim_cur = wanted;
+    ::setrlimit(RLIMIT_NOFILE, &limit);
 #endif
 }
 

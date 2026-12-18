@@ -65,6 +65,15 @@ result<process_exit> run_process(process_spec const& spec);
 // The program run_process would start for argv[0]: the absolute path, or a failure.
 result<std::filesystem::path> find_program(std::string_view program, env_vars const& env, std::filesystem::path const& cwd);
 
+// The soft limit of open descriptors that raise_open_file_limit asks for (docs/PLAN.md decision 177).
+inline constexpr long open_file_limit = 8192;
+
+// POSIX: raises the soft limit of open descriptors (RLIMIT_NOFILE) to open_file_limit, or to the hard limit when that is
+// lower; never lowers it. `otok publish` runs its builds at once, each holding locks, logs and the pipes of its programs,
+// and macOS gives a shell of ssh 256. Best effort: nothing is said when the system refuses. Children inherit it. Nothing on
+// Windows, which has no such limit of handles.
+void raise_open_file_limit();
+
 // "exit code 2", "terminated by signal 9" — for messages.
 std::string describe_exit(process_exit const& e);
 
