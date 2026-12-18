@@ -376,8 +376,16 @@ checks of them: their architectures); then renamed into place, with the
 current time (9). An entry failing any of these is dropped with a warning naming the store, and the next store is
 asked, or the slice is built. A connection to a store that could not be made (refused, no route: nothing was sent) is
 tried once more a second later: the first connection of a newly installed otok may be refused once (seen on macOS). A
-store that cannot be reached then (a network error, an HTTP status other than `200` and `404`) is a warning once per
-command and is not asked again in that command.
+request that fails then (a network error, an HTTP status other than `200` and `404`) is a warning naming the store and
+the request, and the slice or file is built or fetched without the store; nothing is tried again. Reads (lookups,
+downloads) and pushes (12.3) are counted apart: after three failures of a kind in a row, a success of that kind starting
+the count again, the store is given up for that kind in the command, said in the third warning, and is not asked again
+(reads) or not pushed to again (pushes). A store refusing pushes (a read token) is still read.
+
+What an HTTP store holds, as the command finds it there or puts it there (a descriptor read or written, an archive found or
+uploaded), is remembered for the command: it is neither asked for nor uploaded again, by any build of the command (the
+builds of `otok publish` share their stores). One upload of a name runs at a time; another of the same name waits for it
+and then finds the name there.
 
 Stores are not used with `--offline` or `--frozen` (6.1). `otok fetch`, which fetches inputs for building offline, asks them
 for input archives (12.5), not for slices.
@@ -438,8 +446,8 @@ whose names are the contents' hashes, and in `ac/` one of two valid descriptors 
 followed for `GET` and `HEAD` only, so presigned URLs of object stores work behind a server that redirects; libcurl does
 not send the token to another host. The token is never written into a log, a message or a file of otok's.
 
-A network error or another status (`401`, `5xx`) is a warning naming the store and the request, and the store is not
-asked again in that command (12.2): its slices are built.
+A network error or another status (`401`, `5xx`) is a warning naming the store and the request; three of them in a row
+give the store up for the command, reads and pushes apart (12.2), and its slices are built.
 
 ### 12.5 Inputs
 
@@ -452,7 +460,7 @@ share `cas/` with them, both named by their contents.
 recipe's own (3.1). A file the store gives is checked against the hash as a download is; one with other contents is a
 warning naming the store, and the next location is tried. `404` (or no file in a directory store) is a miss once the
 descriptor of its parts is not there either (12.6), said only in the error that no location gave the file. A store that
-cannot be reached is a warning once and is not asked again in the command (12.2). A directory store's file is marked as
+that fails is a warning, and is given up for the command after three failures in a row (12.2). A directory store's file is marked as
 used as its descriptors are (12.1). They are asked by `install`, `update` and `fetch`, not with `--offline`, `--frozen` or
 `--no-build-cache`.
 

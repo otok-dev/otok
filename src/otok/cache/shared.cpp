@@ -8,6 +8,9 @@
 #include <chrono>
 #include <ctime>
 #include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
 #include <system_error>
 #include <vector>
 
@@ -168,10 +171,70 @@ struct shared_store::state
     std::uint64_t part_size = 0;  // what is larger is cut into parts of this size (cache.md 12.6); 0: never
     std::string base;           // an HTTP store: its URL without a final `/`
     http_transport transport;   // an HTTP store's requests
-    // an HTTP store that failed (cache.md 12.2): not asked again in this command
-    mutable std::atomic<bool> unreachable{false};
+
+    // What an HTTP store failed at (cache.md 12.2): reads (lookups, downloads) and pushes counted apart, each kind given up for the
+    // command after `failures_allowed` failures in a row, a success of that kind starting the count again.
+    enum class kind { read, push };
+    static constexpr int failures_allowed = 3;
+    struct failures
+    {
+        std::atomic<int> in_a_row{0};
+        std::atomic<bool> given_up{false};
+    };
+    mutable failures reads, pushes;
+
+    failures& of(kind k) const { return k == kind::read ? reads : pushes; }
+    bool given_up(kind k) const { return of(k).given_up; }
+    void succeeded(kind k) const { of(k).in_a_row = 0; }
+
+    // What an HTTP store holds, as this command found or put there: not asked or sent again (cache.md 12.3). One upload of a
+    // name at a time: a second one waits for the first and finds it there.
+    mutable std::mutex known_mutex;
+    mutable std::set<std::string> known_cas;
+    mutable std::map<std::string, entry_descriptor> known_ac;
+    mutable std::map<std::string, std::shared_ptr<std::mutex>> sending;
+
+    std::unique_lock<std::mutex> sending_lock(std::string const& name) const
+    {
+        std::shared_ptr<std::mutex> m;
+        {
+            std::lock_guard lock{known_mutex};
+            auto& slot = sending[name];
+            if (!slot) slot = std::make_shared<std::mutex>();
+            m = slot;
+        }
+        // the map keeps the mutex alive for the command
+        return std::unique_lock{*m};
+    }
+    bool has_cas(std::string const& sha256) const
+    {
+        std::lock_guard lock{known_mutex};
+        return known_cas.contains(sha256);
+    }
+    void add_cas(std::string const& sha256) const
+    {
+        std::lock_guard lock{known_mutex};
+        known_cas.insert(sha256);
+    }
+    std::optional<entry_descriptor> ac(std::string const& key) const
+    {
+        std::lock_guard lock{known_mutex};
+        auto const it = known_ac.find(key);
+        if (it == known_ac.end()) return std::nullopt;
+        return it->second;
+    }
+    void add_ac(std::string const& key, entry_descriptor d) const
+    {
+        std::lock_guard lock{known_mutex};
+        known_ac.insert_or_assign(key, std::move(d));
+    }
 
     std::string where() const { return "the build cache '" + url + "'"; }
+
+    std::unexpected<error> given_up_error(kind k) const
+    {
+        return std::unexpected{error{where() + (k == kind::read ? " is not asked again in this command" : " is not pushed to again in this command")}};
+    }
 
     result<http_reply> call(std::string method, std::string const& path, std::vector<std::string> headers = {}, fs::path upload = {},
         fs::path download = {}) const
@@ -191,11 +254,15 @@ struct shared_store::state
         return transport(request);
     }
 
-    // A request that went wrong: the store not asked again in this command.
-    std::unexpected<error> broken(std::string const& what) const
+    // A request of kind `k` that went wrong; the last of `failures_allowed` in a row gives that kind up for the command.
+    std::unexpected<error> broken(std::string const& what, kind k) const
     {
-        unreachable = true;
-        return std::unexpected{error{where() + ": " + what + "; it is not asked again in this command"}};
+        failures& f = of(k);
+        // said once: requests under way at the same moment may fail after it
+        if (++f.in_a_row != failures_allowed) return std::unexpected{error{where() + ": " + what}};
+        f.given_up = true;
+        return std::unexpected{error{where() + ": " + what + "; " + std::to_string(failures_allowed)
+            + (k == kind::read ? " failures in a row: it is not asked again in this command" : " failed pushes in a row: it is not pushed to again in this command")}};
     }
 };
 
@@ -233,12 +300,17 @@ result<std::optional<entry_descriptor>> shared_store::lookup(std::string const& 
     state const& s = *state_;
     std::string text;
     if (s.directory.empty()) {
-        if (s.unreachable) return std::optional<entry_descriptor>{};
+        if (auto known = s.ac(key)) return known;
+        if (s.given_up(state::kind::read)) return std::optional<entry_descriptor>{};
         auto reply = s.call("GET", "ac/" + key);
-        if (!reply) return s.broken(reply.error().message);
+        if (!reply) return s.broken(reply.error().message, state::kind::read);
+        if (reply->status != 200 && reply->status != 404) return s.broken("GET ac/" + key + ": " + http_status_text(reply->status), state::kind::read);
+        s.succeeded(state::kind::read);
         if (reply->status == 404) return std::optional<entry_descriptor>{};
-        if (reply->status != 200) return s.broken("GET ac/" + key + ": " + http_status_text(reply->status));
-        text = std::move(reply->body);
+        auto d = read_descriptor(reply->body, "ac/" + key + " of " + s.where());
+        if (!d) return std::unexpected{d.error()};
+        s.add_ac(key, *d);
+        return std::optional<entry_descriptor>{std::move(*d)};
     } else {
         fs::path const file = s.directory / "ac" / key;
         std::error_code ec;
@@ -260,7 +332,7 @@ result<void> shared_store::download(entry_descriptor const& d, fs::path const& f
     state const& s = *state_;
     std::error_code ec;
     fs::remove(long_path(file), ec);
-    if (s.directory.empty() && s.unreachable) return fail(s.where() + " is not asked again in this command");
+    if (s.directory.empty() && s.given_up(state::kind::read)) return s.given_up_error(state::kind::read);
     if (!d.parts.empty()) {
         // the parts in order, each appended to `file` (cache.md 12.6)
         fs::path const piece = file.parent_path() / (path_to_utf8(file.filename()) + ".part");
@@ -281,7 +353,7 @@ result<void> shared_store::download(entry_descriptor const& d, fs::path const& f
                 }
                 if (!reply || reply->status != 200) {
                     out.close();
-                    return failed(s.broken(!reply ? reply.error().message : "GET cas/" + part + ": " + http_status_text(reply->status)));
+                    return failed(s.broken(!reply ? reply.error().message : "GET cas/" + part + ": " + http_status_text(reply->status), state::kind::read));
                 }
                 from = piece;
             } else if (!fs::exists(long_path(from), ec)) {
@@ -302,7 +374,7 @@ result<void> shared_store::download(entry_descriptor const& d, fs::path const& f
         auto reply = s.call("GET", "cas/" + d.archive, {}, {}, file);
         if (!reply || reply->status != 200) {
             fs::remove(long_path(file), ec);
-            return s.broken(!reply ? reply.error().message : "GET cas/" + d.archive + ": " + http_status_text(reply->status));
+            return s.broken(!reply ? reply.error().message : "GET cas/" + d.archive + ": " + http_status_text(reply->status), state::kind::read);
         }
     } else {
         fs::copy_file(long_path(s.directory / "cas" / d.archive), long_path(file), ec);
@@ -313,6 +385,11 @@ result<void> shared_store::download(entry_descriptor const& d, fs::path const& f
     if (!hash || ec || size != d.size || *hash != d.archive) {
         fs::remove(long_path(file), ec);
         return fail(s.where() + ": cas/" + d.archive + " does not have the SHA-256 and size its descriptor names");
+    }
+    if (s.directory.empty()) {
+        s.succeeded(state::kind::read);
+        s.add_cas(d.archive);
+        for (std::string const& part : d.parts) s.add_cas(part);
     }
     return {};
 }
@@ -332,15 +409,23 @@ result<bool> shared_store::put_cas(std::string const& sha256, fs::path const& fi
 {
     state const& s = *state_;
     if (s.directory.empty()) {
-        if (s.unreachable) return fail(s.where() + " is not asked again in this command");
+        using kind = state::kind;
+        if (s.has_cas(sha256)) return false;
+        auto const sending = s.sending_lock("cas/" + sha256);
+        if (s.has_cas(sha256)) return false;  // sent by another thread meanwhile
+        if (s.given_up(kind::push)) return s.given_up_error(kind::push);
         auto stored = s.call("HEAD", "cas/" + sha256);
-        if (!stored) return s.broken(stored.error().message);
-        if (stored->status == 200) return false;
-        auto put = s.call("PUT", "cas/" + sha256, {"If-None-Match: *", "Content-Type: " + content_type}, file);
-        if (!put) return s.broken(put.error().message);
-        if (put->status == 412) return false;
-        if (!written(put->status)) return s.broken("PUT cas/" + sha256 + ": " + http_status_text(put->status));
-        return true;
+        if (!stored) return s.broken(stored.error().message, kind::push);
+        bool added = false;
+        if (stored->status != 200) {
+            auto put = s.call("PUT", "cas/" + sha256, {"If-None-Match: *", "Content-Type: " + content_type}, file);
+            if (!put) return s.broken(put.error().message, kind::push);
+            if (put->status != 412 && !written(put->status)) return s.broken("PUT cas/" + sha256 + ": " + http_status_text(put->status), kind::push);
+            added = put->status != 412;
+        }
+        s.succeeded(kind::push);
+        s.add_cas(sha256);
+        return added;
     }
     fs::path const& base = s.directory;
     std::error_code ec;
@@ -408,12 +493,13 @@ result<bool> shared_store::fetch_file(std::string const& sha256, fs::path const&
     fs::remove(long_path(file), ec);
     bool whole = false;
     if (s.directory.empty()) {
-        if (s.unreachable) return false;
+        if (s.given_up(state::kind::read)) return false;
         auto reply = s.call("GET", "cas/" + sha256, {}, {}, file);
         if (!reply || (reply->status != 200 && reply->status != 404)) {
             fs::remove(long_path(file), ec);
-            return s.broken(!reply ? reply.error().message : "GET cas/" + sha256 + ": " + http_status_text(reply->status));
+            return s.broken(!reply ? reply.error().message : "GET cas/" + sha256 + ": " + http_status_text(reply->status), state::kind::read);
         }
+        s.succeeded(state::kind::read);
         whole = reply->status == 200;
         if (!whole) fs::remove(long_path(file), ec);
     } else {
@@ -446,6 +532,7 @@ result<bool> shared_store::fetch_file(std::string const& sha256, fs::path const&
         fs::remove(long_path(file), ec);
         return fail(s.where() + ": cas/" + sha256 + " does not have that SHA-256");
     }
+    if (s.directory.empty()) s.add_cas(sha256);
     return true;
 }
 
@@ -458,10 +545,15 @@ result<bool> shared_store::put_file(std::string const& sha256, fs::path const& f
     if (s.part_size == 0 || size <= s.part_size) return put_cas(sha256, file, "application/octet-stream");
     // cut into parts (cache.md 12.6), unless the store has it whole: pushed by a machine that does not cut
     if (s.directory.empty()) {
-        if (s.unreachable) return fail(s.where() + " is not asked again in this command");
+        if (s.has_cas(sha256)) return false;
+        if (s.given_up(state::kind::push)) return s.given_up_error(state::kind::push);
         auto stored = s.call("HEAD", "cas/" + sha256);
-        if (!stored) return s.broken(stored.error().message);
-        if (stored->status == 200) return false;
+        if (!stored) return s.broken(stored.error().message, state::kind::push);
+        if (stored->status == 200) {
+            s.succeeded(state::kind::push);
+            s.add_cas(sha256);
+            return false;
+        }
     } else if (fs::exists(long_path(s.directory / "cas" / sha256), ec)) {
         return false;
     }
@@ -497,15 +589,27 @@ result<push_outcome> shared_store::push_to(std::string const& key, fs::path cons
         return {};
     };
     if (s.directory.empty()) {
-        if (s.unreachable) return fail(s.where() + " is not asked again in this command");
+        using kind = state::kind;
+        // the descriptor this command read or wrote: compared, nothing asked (cache.md 12.3)
+        auto const known = [&](entry_descriptor const& there) {
+            if (there.archive != d.archive) out.other = there;
+            return out;
+        };
+        if (auto there = s.ac(key)) return known(*there);
+        auto const sending = s.sending_lock("ac/" + key);
+        if (auto there = s.ac(key)) return known(*there);  // pushed by another thread meanwhile
+        if (s.given_up(kind::push)) return s.given_up_error(kind::push);
         // a server that ignores If-None-Match would replace it: asked first
         auto there = s.call("GET", "ac/" + key);
-        if (!there) return s.broken(there.error().message);
+        if (!there) return s.broken(there.error().message, kind::push);
         if (there->status == 200) {
-            compare(there->body);
-            return out;
+            s.succeeded(kind::push);
+            auto other = read_descriptor(there->body, "ac/" + key + " of " + s.where());
+            if (!other) return out;
+            s.add_ac(key, *other);
+            return known(*other);
         }
-        if (there->status != 404) return s.broken("GET ac/" + key + ": " + http_status_text(there->status));
+        if (there->status != 404) return s.broken("GET ac/" + key + ": " + http_status_text(there->status), kind::push);
         // the archive first, so that a reader never finds a descriptor naming nothing; not sent again when it is there
         if (auto ok = upload(); !ok) return std::unexpected{ok.error()};
         fs::path const text_file = tmp / (path_to_utf8(file.filename()) + ".ac");
@@ -513,14 +617,17 @@ result<push_outcome> shared_store::push_to(std::string const& key, fs::path cons
         auto put = s.call("PUT", "ac/" + key, {"If-None-Match: *", "Content-Type: application/toml"}, text_file);
         std::error_code ec;
         fs::remove(long_path(text_file), ec);
-        if (!put) return s.broken(put.error().message);
+        if (!put) return s.broken(put.error().message, kind::push);
         if (put->status == 412) {
             // pushed by another machine meanwhile
+            s.succeeded(kind::push);
             auto again = s.call("GET", "ac/" + key);
             if (again && again->status == 200) compare(again->body);
             return out;
         }
-        if (!written(put->status)) return s.broken("PUT ac/" + key + ": " + http_status_text(put->status));
+        if (!written(put->status)) return s.broken("PUT ac/" + key + ": " + http_status_text(put->status), kind::push);
+        s.succeeded(kind::push);
+        s.add_ac(key, sent);
         out.added = true;
         return out;
     }

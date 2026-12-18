@@ -3821,8 +3821,8 @@ TEST_F(builder_test, tools_of_slices_found_in_a_cache_are_not_built)
     EXPECT_NE(out.str().find("slices: 3 (0 from the cache)\n"), std::string::npos) << out.str();
 }
 
-// An HTTP store (cache.md 12.4), its token from 'token-file': pushed to, taken from; a store that fails is asked no more and
-// the slices are built
+// An HTTP store (cache.md 12.4), its token from 'token-file': pushed to, taken from; a store that fails three times in a row is
+// asked no more and the slices are built
 TEST_F(builder_test, shares_slices_through_an_http_store)
 {
     std::string const slice = "native-" + machine_arch();
@@ -3846,14 +3846,16 @@ TEST_F(builder_test, shares_slices_through_an_http_store)
     EXPECT_NE(out.str().find("slices: 2 (2 from the cache)\n"), std::string::npos) << out.str();
     EXPECT_EQ(err.str().find("s3cret"), std::string::npos) << err.str();
 
-    // unreachable: one warning, the slices built here
+    // unreachable: a warning for each failure, the store given up after three in a row, the slices built here
     server.set_failing(true);
     ASSERT_EQ(run({"clean"}), 0) << err.str();
     ASSERT_EQ(run({"install"}), 0) << err.str();
     std::string const e = err.str();
-    std::string const warning = "connection refused; it is not asked again in this command";
-    ASSERT_NE(e.find(warning), std::string::npos) << e;
-    EXPECT_EQ(e.find(warning, e.find(warning) + 1), std::string::npos) << e;
+    for (std::string const warning : {"connection refused; 3 failures in a row: it is not asked again in this command",
+             "connection refused; 3 failed pushes in a row: it is not pushed to again in this command"}) {
+        ASSERT_NE(e.find(warning), std::string::npos) << e;
+        EXPECT_EQ(e.find(warning, e.find(warning) + 1), std::string::npos) << e;
+    }
     EXPECT_NE(e.find("built b 2.0 for " + slice), std::string::npos) << e;
 }
 

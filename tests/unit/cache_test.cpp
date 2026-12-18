@@ -1223,12 +1223,12 @@ TEST(shared_cache, http_store)
     EXPECT_EQ(files["ac/" + key], descriptor_text(d));
     EXPECT_FALSE(std::filesystem::exists(dir.path() / "a.tar.zst.ac"));
 
-    // again: the descriptor there, nothing sent; other contents told
+    // again: pushed by this command, nothing asked or sent; other contents told
     std::size_t const before = server.requests().size();
     pushed = store->push(key, dir.path() / "a.tar.zst", d);
     ASSERT_TRUE(pushed) << pushed.error().message;
     EXPECT_FALSE(pushed->added);
-    EXPECT_EQ(server.requests().size(), before + 1);  // its GET alone
+    EXPECT_EQ(server.requests().size(), before);
     entry_descriptor other = d;
     other.archive = std::string(64, 'c');
     pushed = store->push(key, dir.path() / "a.tar.zst", other);
@@ -1253,23 +1253,33 @@ TEST(shared_cache, http_store)
     ASSERT_FALSE(damaged);
     EXPECT_NE(damaged.error().message.find("does not have the SHA-256 and size its descriptor names"), std::string::npos) << damaged.error().message;
 
-    // without the token: refused, and the store asked no more in this command
+    // without the token: refused, and the store asked no more in this command after three failures in a row
     auto anonymous = shared_store::open("https://cache.example.com/team", "", server.transport());
     ASSERT_TRUE(anonymous);
+    std::string const refusal = "the build cache 'https://cache.example.com/team': GET ac/" + key + ": HTTP status 401";
+    for (int i = 0; i < 2; ++i) {
+        auto refused = anonymous->lookup(key);
+        ASSERT_FALSE(refused);
+        EXPECT_EQ(refused.error().message, refusal);
+    }
     auto refused = anonymous->lookup(key);
     ASSERT_FALSE(refused);
-    EXPECT_EQ(refused.error().message, "the build cache 'https://cache.example.com/team': GET ac/" + key
-        + ": HTTP status 401; it is not asked again in this command");
+    EXPECT_EQ(refused.error().message, refusal + "; 3 failures in a row: it is not asked again in this command");
+    std::size_t const asked = server.requests().size();
     auto quiet = anonymous->lookup(key);
     ASSERT_TRUE(quiet) << quiet.error().message;
     EXPECT_FALSE(quiet->has_value());
+    EXPECT_EQ(server.requests().size(), asked);
     // a server that cannot be reached: the same; the token is in no message
     server.set_failing(true);
     auto unreachable = shared_store::open("https://cache.example.com/team", "secret", server.transport());
-    auto failed = unreachable->lookup(key);
-    ASSERT_FALSE(failed);
-    EXPECT_NE(failed.error().message.find("connection refused; it is not asked again in this command"), std::string::npos) << failed.error().message;
-    EXPECT_EQ(failed.error().message.find("secret"), std::string::npos);
+    for (int i = 0; i < 3; ++i) {
+        auto failed = unreachable->lookup(key);
+        ASSERT_FALSE(failed);
+        EXPECT_NE(failed.error().message.find("connection refused"), std::string::npos) << failed.error().message;
+        EXPECT_EQ(failed.error().message.find("secret"), std::string::npos);
+        EXPECT_EQ(failed.error().message.ends_with("; 3 failures in a row: it is not asked again in this command"), i == 2) << failed.error().message;
+    }
     // every request of the store tries a refused connection once more (http_call) before it gives up
     EXPECT_EQ(server.requests_without_retry(), 0);
 }
@@ -1331,7 +1341,8 @@ TEST(shared_cache, input_archives_in_an_http_store)
     std::string const cas = "https://cache.example.com/team/cas/" + abc_sha256;
     // a miss asks for the descriptor of its parts too (cache.md 12.6)
     std::string const parted = "https://cache.example.com/team/ac/" + parted_input_key(abc_sha256);
-    EXPECT_EQ(server.requests(), (std::vector<std::string>{"GET " + cas, "GET " + parted, "HEAD " + cas, "PUT " + cas, "HEAD " + cas}));
+    // the second put asks nothing: this command put it there
+    EXPECT_EQ(server.requests(), (std::vector<std::string>{"GET " + cas, "GET " + parted, "HEAD " + cas, "PUT " + cas}));
 
     auto found = store->fetch_file(abc_sha256, dir.path() / "got");
     ASSERT_TRUE(found) << found.error().message;
@@ -1343,15 +1354,95 @@ TEST(shared_cache, input_archives_in_an_http_store)
     EXPECT_NE(damaged.error().message.find("does not have that SHA-256"), std::string::npos) << damaged.error().message;
     EXPECT_FALSE(std::filesystem::exists(dir.path() / "bad"));
 
-    // a store out of reach: an error once, then not asked again in this command
+    // a store out of reach: an error each time, not asked again in this command after the third in a row
     server.set_failing(true);
     auto unreachable = shared_store::open("https://cache.example.com/team", "secret", server.transport());
-    auto failed = unreachable->fetch_file(abc_sha256, dir.path() / "got2");
-    ASSERT_FALSE(failed);
-    EXPECT_NE(failed.error().message.find("it is not asked again in this command"), std::string::npos) << failed.error().message;
+    for (int i = 0; i < 3; ++i) {
+        auto failed = unreachable->fetch_file(abc_sha256, dir.path() / "got2");
+        ASSERT_FALSE(failed);
+        EXPECT_EQ(failed.error().message.find("it is not asked again in this command") != std::string::npos, i == 2) << failed.error().message;
+    }
     auto quiet = unreachable->fetch_file(abc_sha256, dir.path() / "got2");
     ASSERT_TRUE(quiet) << quiet.error().message;
     EXPECT_FALSE(*quiet);
+}
+
+// Failed pushes (cache.md 12.2): each a warning of its own, the push given up after three in a row, a success counting
+// again; reads go on
+TEST(shared_cache, pushes_given_up_after_three_failures_in_a_row)
+{
+    test::temp_dir dir;
+    test::fake_http_store server{"https://cache.example.com/team", "secret"};
+    auto store = shared_store::open("https://cache.example.com/team", "secret", server.transport());
+    ASSERT_TRUE(store) << store.error().message;
+    server.set("cas/" + std::string(64, 'a'), "there");
+    auto const put = [&](int n) {
+        std::string const name = "f" + std::to_string(n);
+        dir.write(name, name);
+        return store->put_file(sha256_hex(name), dir.path() / name);
+    };
+    std::string const failure = "the build cache 'https://cache.example.com/team': Recv failure: Connection reset by peer";
+    server.set_failing_puts(true);
+    for (int n = 0; n < 2; ++n) {
+        auto failed = put(n);
+        ASSERT_FALSE(failed);
+        EXPECT_EQ(failed.error().message, failure);
+    }
+    server.set_failing_puts(false);
+    auto added = put(2);
+    ASSERT_TRUE(added) << added.error().message;
+    EXPECT_TRUE(*added);
+    server.set_failing_puts(true);
+    for (int n = 3; n < 6; ++n) {
+        auto failed = put(n);
+        ASSERT_FALSE(failed);
+        std::string const expected = failure + (n == 5 ? "; 3 failed pushes in a row: it is not pushed to again in this command" : "");
+        EXPECT_EQ(failed.error().message, expected);
+    }
+    std::size_t const asked = server.requests().size();
+    auto given_up = put(6);
+    ASSERT_FALSE(given_up);
+    EXPECT_EQ(given_up.error().message, "the build cache 'https://cache.example.com/team' is not pushed to again in this command");
+    EXPECT_EQ(server.requests().size(), asked);
+    // the store is still read
+    auto found = store->fetch_file(std::string(64, 'a'), dir.path() / "got");
+    ASSERT_FALSE(found);
+    EXPECT_NE(found.error().message.find("does not have that SHA-256"), std::string::npos) << found.error().message;
+    EXPECT_EQ(server.requests().size(), asked + 1);
+}
+
+// One push of a name per command (cache.md 12.3): pushes of one slice at the same moment send it once, and later ones ask nothing
+TEST(shared_cache, one_push_of_a_name_per_command)
+{
+    test::temp_dir dir;
+    write_slice_entry(dir, "library = z\n");
+    std::string const key = sha256_hex("library = z\n");
+    test::fake_http_store server{"https://cache.example.com/team", "secret"};
+    auto store = shared_store::open("https://cache.example.com/team", "secret", server.transport());
+    ASSERT_TRUE(store) << store.error().message;
+    auto archive = write_entry_archive(dir.path() / "entry", dir.path() / "a.tar.zst");
+    ASSERT_TRUE(archive) << archive.error().message;
+    entry_descriptor const d = describe_push(*archive, "me");
+    std::atomic<int> added{0};
+    std::vector<std::thread> pushes;
+    for (int i = 0; i < 4; ++i) {
+        // a copy of the store, as the builds of otok publish have
+        pushes.emplace_back([&, copy = *store] {
+            auto pushed = copy.push(key, dir.path() / "a.tar.zst", d);
+            if (pushed && pushed->added) ++added;
+        });
+    }
+    for (std::thread& t : pushes) t.join();
+    EXPECT_EQ(added, 1);
+    auto const requests = server.requests();
+    std::string const base = "https://cache.example.com/team/";
+    EXPECT_EQ(requests, (std::vector<std::string>{"GET " + base + "ac/" + key, "HEAD " + base + "cas/" + archive->sha256,
+        "PUT " + base + "cas/" + archive->sha256, "PUT " + base + "ac/" + key}));
+    // its descriptor known: a lookup asks nothing either
+    auto found = store->lookup(key);
+    ASSERT_TRUE(found && found->has_value());
+    EXPECT_EQ((*found)->archive, archive->sha256);
+    EXPECT_EQ(server.requests().size(), requests.size());
 }
 
 namespace {

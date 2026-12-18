@@ -252,6 +252,7 @@ public:
                 return http_answer(200, it->second);
             }
             if (e.method == "PUT") {
+                if (s->failing_puts) return fail("Recv failure: Connection reset by peer");
                 bool const only_new = std::ranges::find(e.headers, "If-None-Match: *") != e.headers.end();
                 if (only_new && it != s->files.end()) return http_answer(412, "");
                 std::string body = e.body;
@@ -294,6 +295,12 @@ public:
         std::lock_guard lock{state_->m};
         state_->failing = failing;
     }
+    // PUTs alone fail, as a connection reset while sending
+    void set_failing_puts(bool failing)
+    {
+        std::lock_guard lock{state_->m};
+        state_->failing_puts = failing;
+    }
 
 private:
     struct state
@@ -303,6 +310,7 @@ private:
         std::map<std::string, std::string> files;
         std::vector<std::string> requests;
         bool failing = false;
+        bool failing_puts = false;
         int without_retry = 0;
     };
     std::shared_ptr<state> state_;
