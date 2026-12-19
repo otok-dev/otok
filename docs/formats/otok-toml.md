@@ -957,7 +957,8 @@ resolution fails, naming them. With a standard, given or chosen:
 - the helpers pass it as each build system takes it (`CMAKE_CXX_STANDARD`, `CMAKE_C_STANDARD` (`90` for
   C89) with `CMAKE_CXX_EXTENSIONS` and `CMAKE_C_EXTENSIONS` on, meson's `cpp_std` and `c_std`, b2's `cxxstd` and
   `cxxstd-dialect=gnu`; `build-lua-api.md` 6.2), so none adds another after
-  it; `build.lua` reads them as `slice.cxx_standard` and `slice.c_standard`;
+  it; in CMake builds CMake gives the flag instead of otok, the one it knows for the compiler (MSVC's `/std:c++23`
+  where `cl` has it), and the CMake toolchain file leaves otok's out; `build.lua` reads them as `slice.cxx_standard` and `slice.c_standard`;
 - it is part of the slice key (`cache-key.md` 3).
 
 `-std=` in `cxxflags` and `cflags` (and MSVC's `/std:`) is an error: the standard is the key.

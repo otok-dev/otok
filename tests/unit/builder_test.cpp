@@ -1195,11 +1195,17 @@ TEST_F(builder_test, passes_the_standards)
                                "    assert(slice.c_standard == 99)\n"
                                "    assert(slice.toolchain.cflags[#slice.toolchain.cflags] == '-std=gnu99')\n"
                                "    assert(slice.toolchain.env.CFLAGS:find('-std=gnu99', 1, true))\n"
-                               // CMake's Objective-C takes C's standard, its assembly none
+                               // CMake gives the flags from its variables, none of otok's in its *_INIT (docs/PLAN.md decision 179)
                                "    local tc = otok.read(otok.cmake_toolchain())\n"
-                               "    assert(tc:match('CMAKE_OBJC_FLAGS_INIT \"([^\"]*)\"'):find('-std=gnu99', 1, true))\n"
-                               "    assert(tc:match('CMAKE_OBJCXX_FLAGS_INIT \"([^\"]*)\"'):find(flag, 1, true))\n"
-                               "    assert(not tc:match('CMAKE_ASM_FLAGS_INIT \"([^\"]*)\"'):find('-std=', 1, true))\n";
+                               "    assert(tc:find('set(CMAKE_C_STANDARD 99 CACHE', 1, true))\n"
+                               "    assert(tc:find('set(CMAKE_CXX_STANDARD ' .. slice.cxx_standard .. ' CACHE', 1, true))\n"
+                               "    assert(tc:find('set(CMAKE_CXX_STANDARD_REQUIRED ON CACHE', 1, true))\n"
+                               "    assert(tc:find('set(CMAKE_C_EXTENSIONS ON CACHE', 1, true))\n"
+                               "    assert(tc:find('set(CMAKE_POLICY_DEFAULT_CMP0067 NEW CACHE', 1, true))\n"
+                               "    for _, lang in ipairs({ 'C', 'CXX', 'OBJC', 'OBJCXX', 'ASM' }) do\n"
+                               "        local init = tc:match('CMAKE_' .. lang .. '_FLAGS_INIT \"([^\"]*)\"')\n"
+                               "        assert(init and not init:find('-std=', 1, true) and not init:find('/std:', 1, true), lang)\n"
+                               "    end\n";
     write_recipe("b", "2.0", build_lua("b", checks), options_of_b);
     write_recipe("a", "1.0", build_lua("a", checks), "[deps.b]\nversion = \">= 1\"\ndefault-recipe = \"p/b\"\n");
     with("23");

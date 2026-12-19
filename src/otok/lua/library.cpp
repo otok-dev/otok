@@ -495,8 +495,11 @@ int otok_cmake(lua_State* L)
         configure.push_back("-DCMAKE_BUILD_TYPE=" + type);
     }
     configure.push_back(std::string{"-DBUILD_SHARED_LIBS="} + (e.slice.linkage == "dynamic" ? "ON" : "OFF"));
-    // the project's standards (otok-toml.md 5.1): CMake then adds none of its own below them; C89 is CMake's 90; their GNU
-    // dialects, as the flags of the slice (docs/PLAN.md decision 161), which MSVC, without any, ignores
+    // the project's standards (otok-toml.md 5.1), as the toolchain file sets them: CMake gives their flags, otok's are not in
+    // its *_INIT (docs/PLAN.md decision 179); C89 is CMake's 90; their GNU dialects, as the flags of the slice (decision 161),
+    // which MSVC, without any, ignores; try_compile takes them in projects whose minimum is below 3.8 too, as it took otok's
+    // flags (CMP0067), here since cmake_minimum_required reads the default before the toolchain file is read
+    if (e.slice.c_standard || e.slice.cxx_standard) configure.push_back("-DCMAKE_POLICY_DEFAULT_CMP0067=NEW");
     if (e.slice.c_standard) {
         configure.push_back("-DCMAKE_C_STANDARD=" + std::to_string(*e.slice.c_standard == 89 ? 90 : *e.slice.c_standard));
         configure.push_back("-DCMAKE_C_STANDARD_REQUIRED=ON");

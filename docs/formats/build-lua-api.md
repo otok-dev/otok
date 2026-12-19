@@ -1,4 +1,3 @@
-| `version` | string | The version of the recipe being built, as `[recipe] version` gives it (`recipe-toml.md` 3), without the revision: `"1.6.47"`. For the files a build writes itself (a `.pc` file's `Version:`, a path holding the version), so that a new version of the recipe needs no edit of `build.lua`. |
 # `build.lua` — recipe build script, API 1
 
 Status: draft. Recipe metadata is in [recipe-toml.md](recipe-toml.md); common rules in
@@ -84,6 +83,7 @@ A read-only table. Paths are absolute, with `/` as separator on every host.
 |---|---|---|
 | `name` | string | `"iossim-arm64"` |
 | `os` | string | The target (common 4): `"apple"`, `"android"`, `"windows"` or `"linux"`. |
+| `version` | string | The version of the recipe being built, as `[recipe] version` gives it (`recipe-toml.md` 3), without the revision: `"1.6.47"`. For the files a build writes itself (a `.pc` file's `Version:`, a path holding the version), so that a new version of the recipe needs no edit of `build.lua`. |
 | `platform` | string | `"iossim"` |
 | `arch` | string | `"arm64"` |
 | `environment` | string | The build environment (common 4.2) of the slice, its host without architecture: `"macos/xcode"`, `"linux/clang-cl"`, `"windows/ndk"` (also when the recipe says `"*/ndk"`). |
@@ -380,8 +380,9 @@ generators. `defines` are passed sorted by name, so the command line is the same
 Flags in CMake builds: the generated toolchain file sets `CMAKE_<LANG>_FLAGS_INIT` and the linker
 flags `CMAKE_{EXE,SHARED,MODULE}_LINKER_FLAGS_INIT` to `slice.toolchain.cflags`/`cxxflags`/`ldflags` (and
 `CMAKE_STATIC_LINKER_FLAGS_INIT` to `arflags`, when there are any)
-(C and OBJC to `cflags`, CXX and OBJCXX to `cxxflags`, ASM to `cflags` without the flag of the C standard, so that
-Objective-C and assembly are compiled for the slice too: Mac Catalyst's `-target`) and sets every `CMAKE_<LANG>_FLAGS_<CONFIG>` to empty, so CMake adds no configuration flags of its own
+(C and OBJC to `cflags`, CXX and OBJCXX to `cxxflags`, so that Objective-C and assembly are compiled for the slice
+too: Mac Catalyst's `-target`; ASM to `cflags`; all of them without the flag of the standard, which CMake gives, see
+below) and sets every `CMAKE_<LANG>_FLAGS_<CONFIG>` to empty, so CMake adds no configuration flags of its own
 after otok's and the project's (`otok-toml.md` 4.3). `otok.cmake` runs without `CFLAGS`, `CXXFLAGS`
 and `LDFLAGS` in the environment, which CMake would add a second time. For dynamic `apple` slices the
 toolchain file sets `CMAKE_INSTALL_NAME_DIR` to `@rpath`, so dynamic libraries get
@@ -396,10 +397,14 @@ prefixes of other package managers (`CMAKE_IGNORE_PREFIX_PATH`: `/usr/local`, `/
 (`CMAKE_FIND_USE_CMAKE_SYSTEM_PATH` off). The system's own libraries stay findable (`/usr`, the SDK).
 
 The standards (`slice.cxx_standard`, `slice.c_standard`, `otok-toml.md` 5.1), when the target has them, are
-passed as each build system takes them, so none adds a standard of its own after otok's flag: `otok.cmake`
-defines `CMAKE_CXX_STANDARD=<n>`, `CMAKE_CXX_STANDARD_REQUIRED=ON` and `CMAKE_CXX_EXTENSIONS=ON` (the GNU dialect of the flag), and the
-same `CMAKE_C_*` (`90` for C89) (a project's `CMakeLists.txt` that sets them itself still wins in its own
-targets); `otok.meson` sets the options `cpp_std=gnu++<n>` and `c_std=gnu<n>` (with MSVC, `c++<n>` and `c<n>`, whose meson knows them so,
+passed as each build system takes them, so none adds a standard of its own after otok's flag. In CMake builds
+CMake alone gives the flag, the one it knows for the compiler it detects (MSVC: `/std:c++23` where `cl` has it): the
+generated toolchain file sets `CMAKE_CXX_STANDARD` to `<n>`, `CMAKE_CXX_STANDARD_REQUIRED` and `CMAKE_CXX_EXTENSIONS`
+on (the GNU dialect of the flag), and the same `CMAKE_C_*` (`90` for C89), as cache entries, and leaves the flag out of
+its `CMAKE_<LANG>_FLAGS_INIT`, so that a command line has one standard flag. `CMAKE_POLICY_DEFAULT_CMP0067` is `NEW`
+there too, so that the configure checks (`try_compile`) of a project whose minimum is below 3.8 are compiled in the
+standard as well. `otok.cmake` defines the same values, the policy default included (a
+project's `CMakeLists.txt` that sets them itself still wins in its own targets); `otok.meson` sets the options `cpp_std=gnu++<n>` and `c_std=gnu<n>` (with MSVC, `c++<n>` and `c<n>`, whose meson knows them so,
 `c++latest` and `clatest` for 23 and later, and no `c_std` for C89 and C99), and fails when the recipe's
 `options` give another; `otok.b2` adds the properties `cxxstd=<n>` and, unless `args` have one, `cxxstd-dialect=gnu`, and fails when the recipe's `args` have
 another `cxxstd=`. A recipe that chooses a standard itself takes `slice.cxx_standard` or `slice.c_standard`

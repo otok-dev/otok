@@ -681,6 +681,49 @@ TEST(host_target, installs_a_project_end_to_end)
     EXPECT_NE(p.out.str().find("output 'Otok': 0 copied, 2 unchanged, 0 removed\n"), std::string::npos) << p.out.str();
 }
 
+// The C++ standard in a CMake build (otok-toml.md 5.1, docs/PLAN.md decision 179): CMake's flag alone, none of otok's in the
+// *_INIT flags, and the configure checks of a project whose minimum is below 3.8 (CMP0067 unset) compiled with it too.
+TEST(host_target, gives_cmake_the_standard)
+{
+    host_project p{"tiny"};
+    if (std::string const missing = p.missing_tools(); !missing.empty()) GTEST_SKIP() << missing;
+    std::string manifest = p.manifest();
+    manifest.replace(manifest.find("[deps.tiny-a]"), 0, "cxx-standard = 23\n");
+    p.write("otok.toml", manifest);
+    p.write("vendor/tiny-a/CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(tiny_a C CXX)\n"
+        "foreach(flags \"${CMAKE_CXX_FLAGS}\" \"${CMAKE_C_FLAGS}\")\n"
+        "    if(flags MATCHES \"[-/]std[:=]\")\n"
+        "        message(FATAL_ERROR \"a standard flag of otok's: ${flags}\")\n"
+        "    endif()\n"
+        "endforeach()\n"
+        "include(CheckCXXSourceCompiles)\n"
+        "check_cxx_source_compiles(\"\n"
+        "#if defined(_MSVC_LANG) ? _MSVC_LANG <= 202002L : __cplusplus <= 202002L\n"
+        "#error not C++23\n"
+        "#endif\n"
+        "int main() { return 0; }\n"
+        "\" TINY_A_CXX23)\n"
+        "if(NOT TINY_A_CXX23)\n"
+        "    message(FATAL_ERROR \"the configure check does not compile with C++23\")\n"
+        "endif()\n"
+        "add_library(tiny_a STATIC tiny_a.c tiny_a_cxx.cpp)\n"
+        "target_compile_definitions(tiny_a PRIVATE TINY_A_VALUE=1)\n"
+        "install(TARGETS tiny_a ARCHIVE DESTINATION lib)\n"
+        "install(FILES tiny_a.h DESTINATION include)\n");
+    p.write("vendor/tiny-a/tiny_a_cxx.cpp", "#if defined(_MSVC_LANG) ? _MSVC_LANG <= 202002L : __cplusplus <= 202002L\n#error not C++23\n#endif\nint tiny_a_cxx() { return 23; }\n");
+    ASSERT_EQ(p.run({"install"}), 0) << p.err.str() << p.out.str();
+    // one standard flag per compile line: no D9025 of MSVC
+    std::string logs;
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator{p.cache_dir(), ec}; !ec && it != std::filesystem::recursive_directory_iterator{}; it.increment(ec)) {
+        if (it->path().extension() == ".log") logs += read_file(it->path()).value_or("");
+    }
+    EXPECT_NE(logs.find("tiny_a_cxx.cpp"), std::string::npos) << "no build log of tiny-a";
+    EXPECT_EQ(logs.find("D9025"), std::string::npos) << logs;
+}
+
 // otok.dev.toml (otok-dev-toml.md 4): tiny-a from a working tree, built in a work directory kept between installs, so
 // that only what changed is compiled again; tiny-b, which depends on it, from the cache while tiny-a's output stays.
 TEST(host_target, builds_working_trees_incrementally)

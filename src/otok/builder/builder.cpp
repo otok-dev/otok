@@ -906,23 +906,43 @@ std::string cmake_flags_string(std::vector<std::string> const& flags)
     return text;
 }
 
+// The flags without the standard's (otok-toml.md 5.1), which CMake gives in its builds.
+std::vector<std::string> without_standard(std::vector<std::string> const& flags)
+{
+    std::vector<std::string> kept;
+    for (std::string const& f : flags)
+        if (!f.starts_with("-std=") && !f.starts_with("/std:") && !f.starts_with("-std:")) kept.push_back(f);
+    return kept;
+}
+
 // The flags part of the CMake toolchain file (build-lua-api.md 6.2): every flag of the slice in the
-// *_INIT variables, and no configuration flags of CMake's own after them.
-std::string cmake_flags(slice_toolchain const& t)
+// *_INIT variables, and no configuration flags of CMake's own after them. The standards are CMake's
+// variables, not flags: CMake adds the flag it knows for the compiler after the *_INIT ones, so otok's would come
+// twice, and differ from CMake's where it knows a newer one (MSVC's /std:c++23 beside /std:c++latest, D9025).
+std::string cmake_flags(slice_toolchain const& t, std::optional<int> c_standard, std::optional<int> cxx_standard)
 {
     std::string const ld = cmake_flags_string(t.ldflags);
-    std::string const c = cmake_flags_string(t.cflags);
-    std::string const cxx = cmake_flags_string(t.cxxflags);
-    // assembly takes the flags of C but its standard, which clang refuses for it
-    std::vector<std::string> asm_flags;
-    for (std::string const& f : t.cflags)
-        if (!f.starts_with("-std=") && !f.starts_with("/std:") && !f.starts_with("-std:")) asm_flags.push_back(f);
-    std::string text = "\n# Flags: otok's, then the project's (otok-toml.md 4.3); CMake adds no configuration flags of its own.\n"
+    std::string const c = cmake_flags_string(without_standard(t.cflags));
+    std::string const cxx = cmake_flags_string(without_standard(t.cxxflags));
+    std::string text;
+    // try_compile of projects whose minimum is below 3.8 takes the standards too, as it took otok's flags; otok.cmake
+    // passes it on the command line as well, read by cmake_minimum_required before this file
+    if (c_standard || cxx_standard) text += "\n# The standards (otok-toml.md 5.1): CMake gives their flags; Objective-C takes C's.\n"
+                                            "set(CMAKE_POLICY_DEFAULT_CMP0067 NEW CACHE STRING \"try_compile takes the standards of otok\")\n";
+    for (auto const& [lang, standard] : {std::pair{"C", c_standard}, std::pair{"CXX", cxx_standard}}) {
+        if (!standard) continue;
+        // C89 is CMake's 90
+        std::string const value = std::to_string(*standard == 89 && std::string_view{lang} == "C" ? 90 : *standard);
+        text += std::string{"set(CMAKE_"} + lang + "_STANDARD " + value + " CACHE STRING \"The standard of otok\")\n"
+                "set(CMAKE_" + lang + "_STANDARD_REQUIRED ON CACHE BOOL \"The standard of otok\")\n"
+                "set(CMAKE_" + lang + "_EXTENSIONS ON CACHE BOOL \"The standard of otok\")\n";
+    }
+    text += "\n# Flags: otok's, then the project's (otok-toml.md 4.3); CMake adds no configuration flags of its own.\n"
            "set(CMAKE_C_FLAGS_INIT \"" + c + "\")\n"
            "set(CMAKE_CXX_FLAGS_INIT \"" + cxx + "\")\n"
            "set(CMAKE_OBJC_FLAGS_INIT \"" + c + "\")\n"
            "set(CMAKE_OBJCXX_FLAGS_INIT \"" + cxx + "\")\n"
-           "set(CMAKE_ASM_FLAGS_INIT \"" + cmake_flags_string(asm_flags) + "\")\n"
+           "set(CMAKE_ASM_FLAGS_INIT \"" + c + "\")\n"
            "set(CMAKE_EXE_LINKER_FLAGS_INIT \"" + ld + "\")\n"
            "set(CMAKE_SHARED_LINKER_FLAGS_INIT \"" + ld + "\")\n"
            "set(CMAKE_MODULE_LINKER_FLAGS_INIT \"" + ld + "\")\n";
@@ -3252,7 +3272,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
                 for (std::string const& d : dirs) ignored += " " + d;
                 ignored += ")\n";
 #endif
-                write_if_changed(slice.cmake_toolchain, profile->cmake_toolchain + ignored + cmake_flags(slice.toolchain));
+                write_if_changed(slice.cmake_toolchain, profile->cmake_toolchain + ignored + cmake_flags(slice.toolchain, slice.c_standard, slice.cxx_standard));
             }
             slice.meson_file = base / "meson.ini";
             auto const pkg_config = slice.toolchains.find("pkg-config");

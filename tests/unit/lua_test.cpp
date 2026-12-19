@@ -839,7 +839,7 @@ end
     ASSERT_TRUE(out.has_value()) << out.error().message;
     ASSERT_EQ(specs.size(), 7u);  // cmake configure and build, b2 twice, meson setup, build and install
     for (char const* define : {"-DCMAKE_CXX_STANDARD=23", "-DCMAKE_CXX_STANDARD_REQUIRED=ON", "-DCMAKE_CXX_EXTENSIONS=ON",
-             "-DCMAKE_C_STANDARD=90", "-DCMAKE_C_STANDARD_REQUIRED=ON", "-DCMAKE_C_EXTENSIONS=ON"}) {
+             "-DCMAKE_C_STANDARD=90", "-DCMAKE_C_STANDARD_REQUIRED=ON", "-DCMAKE_C_EXTENSIONS=ON", "-DCMAKE_POLICY_DEFAULT_CMP0067=NEW"}) {
         EXPECT_NE(std::ranges::find(specs[0].argv, define), specs[0].argv.end()) << define;
     }
     EXPECT_EQ(std::ranges::count(specs[2].argv, "cxxstd=23"), 1);
@@ -856,7 +856,7 @@ end
     slice.cxx_standard.reset();
     out = run("function build(slice)\n    assert(slice.cxx_standard == nil)\n    otok.cmake{ install = false }\n    otok.b2{ b2 = 'b2' }\n    return finish(slice)\nend\n");
     ASSERT_TRUE(out.has_value()) << out.error().message;
-    EXPECT_EQ(std::ranges::count_if(specs[0].argv, [](std::string const& a) { return a.starts_with("-DCMAKE_CXX_STANDARD") || a.starts_with("-DCMAKE_C_STANDARD"); }), 0);
+    EXPECT_EQ(std::ranges::count_if(specs[0].argv, [](std::string const& a) { return a.starts_with("-DCMAKE_CXX_STANDARD") || a.starts_with("-DCMAKE_C_STANDARD") || a.starts_with("-DCMAKE_POLICY_DEFAULT_CMP0067"); }), 0);
     EXPECT_EQ(std::ranges::count_if(specs[2].argv, [](std::string const& a) { return a.starts_with("cxxstd="); }), 0);
     EXPECT_EQ(std::ranges::count_if(specs[2].argv, [](std::string const& a) { return a.starts_with("cxxstd-dialect="); }), 0);
 }
