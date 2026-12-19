@@ -967,7 +967,10 @@ resolution fails, naming them. With a standard, given or chosen:
 A static library linked into a dynamic one exports all its global symbols from it unless the link hides them: a
 dynamic curl would export the whole of libcrypto, and with another OpenSSL in the process calls could reach either.
 The static libraries a dynamic slice holds a copy of (5) are hidden in it, unless its recipe exports one
-(`recipe-toml.md` 9, `export`):
+(`recipe-toml.md` 9, `export`). Only the dynamic library's own recipe exports: a library it exports stays exported also
+when another of its static dependencies depends on it, and `export` in the recipe of a static dependency on the way
+counts for nothing. Export does not pass on: the static dependencies of an exported library are hidden unless the
+recipe exports them too.
 
 - Linux and Android: `-Wl,--exclude-libs,<archives>` with the file names of their archives (`libssl.a:libcrypto.a`;
   GNU ld and lld match the name, not a path, wherever the option stands on the line, and it holds over a version

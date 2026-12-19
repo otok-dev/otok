@@ -307,6 +307,17 @@ void restore_launched_programs(std::filesystem::path const& root, std::filesyste
 // ("<pid> <parent> started-32-bit <path of the program> <status>", docs/PLAN.md decision 173); none without the file.
 std::vector<std::string> programs_32_bit(std::filesystem::path const& sandbox_log);
 
+// The libraries `p`'s own recipe exports in configuration `c` (`[deps.<library>] export = true` with a `when` that holds):
+// never hidden in its dynamic slices, and the key `exports` of those (cache-key.md 3, docs/PLAN.md decision 178).
+std::set<std::string> exported_libraries(resolved_package const& p, std::size_t c, std::string const& os, std::string const& platform);
+
+// The static archives inside a dynamic slice of `p`, configuration `c` (otok-toml.md 5.2): of its static dependencies, and of
+// theirs through static ones, but those `p`'s own recipe exports (`[deps.<library>] export` with a `when` that holds), on
+// whichever path they are reached; an exported library's own static dependencies are still hidden unless exported too
+// (docs/PLAN.md decision 178). `dep_slice` finds a dependency's slice of the same platform, architecture and configuration.
+std::vector<std::filesystem::path> hidden_archives(resolution const& r, resolved_package const& p, std::size_t c, std::string const& os,
+    std::string const& platform, std::function<built_slice const*(resolved_package const&)> const& dep_slice);
+
 }  // namespace detail
 
 class builder

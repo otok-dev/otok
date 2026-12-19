@@ -3968,3 +3968,137 @@ TEST_F(builder_test, dev_resources_without_dest_are_copied_into_the_work_directo
     ASSERT_EQ(run({"install"}), 0) << err.str();
     EXPECT_NE(err.str().find("resource in the work directory at /resources/r: changed"), std::string::npos) << err.str();
 }
+
+// ---- the static archives hidden in a dynamic slice (otok-toml.md 5.2, docs/PLAN.md decision 178)
+
+namespace {
+
+struct hidden_graph
+{
+    struct edge
+    {
+        std::string library;
+        bool export_symbols = false;
+        std::optional<std::vector<std::string>> platform;  // `when = { platform = … }` of the edge
+    };
+
+    otok::test::temp_dir dir;
+    resolution r;
+    std::map<std::string, built_slice> slices;
+
+    // `p` dynamic; every other library static with the archive `lib<library>.a`
+    void add(std::string const& library, std::vector<edge> const& edges)
+    {
+        auto rec = std::make_shared<otok::recipe>();
+        rec->library = library;
+        for (edge const& e : edges) {
+            recipe_dependency d;
+            d.library = e.library;
+            d.export_symbols = e.export_symbols;
+            if (e.platform) {
+                condition c;
+                c.platform = *e.platform;
+                d.when = std::move(c);
+            }
+            rec->dependencies.push_back(std::move(d));
+        }
+        resolved_package pkg;
+        pkg.library = library;
+        pkg.target = "android";
+        pkg.id = library;
+        pkg.chosen.recipe = std::move(rec);
+        pkg.configurations.resize(1);
+        r.packages.push_back(std::move(pkg));
+        built_slice s;
+        s.spec.platform = "android";
+        s.spec.linkage = library == "p" ? "dynamic" : "static";
+        if (library != "p") {
+            dir.write("lib" + library + ".a", "!<arch>\n");
+            s.output.libraries[library] = dir.path() / ("lib" + library + ".a");
+        }
+        slices[library] = std::move(s);
+    }
+
+    std::vector<std::string> hidden() const
+    {
+        resolved_package const* p = r.find("p", "android");
+        auto const archives = detail::hidden_archives(r, *p, 0, "android", "android", [&](resolved_package const& dp) -> built_slice const* {
+            auto const it = slices.find(dp.library);
+            return it == slices.end() ? nullptr : &it->second;
+        });
+        std::vector<std::string> out;
+        for (auto const& a : archives) out.push_back(path_to_utf8(a.filename().generic_u8string()));
+        std::ranges::sort(out);
+        return out;
+    }
+};
+
+using names = std::vector<std::string>;
+
+}  // namespace
+
+TEST(hidden_archives, an_exported_library_reached_through_another_static_one_stays_exported)
+{
+    for (bool const exported_first : {true, false}) {
+        hidden_graph g;
+        std::vector<hidden_graph::edge> edges{{"a", true}, {"b"}};
+        if (!exported_first) std::ranges::reverse(edges);
+        g.add("p", edges);
+        g.add("a", {});
+        g.add("b", {{"a"}});
+        EXPECT_EQ(g.hidden(), (names{"libb.a"})) << exported_first;
+    }
+}
+
+TEST(hidden_archives, an_exported_library_two_levels_deep_stays_exported)
+{
+    hidden_graph g;
+    g.add("p", {{"b"}, {"a", true}});
+    g.add("b", {{"c"}});
+    g.add("c", {{"a"}});
+    g.add("a", {});
+    EXPECT_EQ(g.hidden(), (names{"libb.a", "libc.a"}));
+}
+
+TEST(hidden_archives, an_export_whose_when_does_not_hold_hides_the_library)
+{
+    hidden_graph g;
+    g.add("p", {{"a", true, std::vector<std::string>{"ios"}}, {"b"}});
+    g.add("a", {});
+    g.add("b", {{"a"}});
+    EXPECT_EQ(g.hidden(), (names{"liba.a", "libb.a"}));
+}
+
+TEST(hidden_archives, the_export_of_a_static_recipe_counts_for_nothing)
+{
+    hidden_graph g;
+    g.add("p", {{"b"}});
+    g.add("b", {{"a", true}});
+    g.add("a", {});
+    EXPECT_EQ(g.hidden(), (names{"liba.a", "libb.a"}));
+}
+
+TEST(hidden_archives, the_static_dependencies_of_an_exported_library_are_hidden)
+{
+    hidden_graph g;
+    g.add("p", {{"a", true}});
+    g.add("a", {{"c"}});
+    g.add("c", {});
+    EXPECT_EQ(g.hidden(), (names{"libc.a"}));
+
+    hidden_graph both;
+    both.add("p", {{"a", true}, {"c", true}});
+    both.add("a", {{"c"}});
+    both.add("c", {});
+    EXPECT_TRUE(both.hidden().empty());
+}
+
+TEST(exported_libraries, those_of_the_recipe_whose_when_holds)
+{
+    hidden_graph g;
+    g.add("p", {{"b", true}, {"a", true}, {"c", true, std::vector<std::string>{"ios"}}, {"d"}});
+    EXPECT_EQ(detail::exported_libraries(*g.r.find("p", "android"), 0, "android", "android"), (std::set<std::string>{"a", "b"}));
+    hidden_graph none;
+    none.add("p", {{"a"}});
+    EXPECT_TRUE(detail::exported_libraries(*none.r.find("p", "android"), 0, "android", "android").empty());
+}

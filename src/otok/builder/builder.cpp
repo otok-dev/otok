@@ -48,32 +48,6 @@ constexpr char const* toolchain_profile_version = "14";  // 2: -DNDEBUG, /MD, -f
 // 1980-01-01, the earliest time zip archives can store (build-lua-api.md 5).
 constexpr char const* source_date_epoch = "315532800";
 
-// The static archives inside a dynamic slice of `p` (otok-toml.md 5.2): of its static dependencies, and of theirs through
-// static ones, but those a recipe exports (`[deps.<library>] export`). `dep_slice` finds a dependency's slice of the same
-// platform, architecture and configuration.
-std::vector<fs::path> hidden_archives(resolution const& r, resolved_package const& p, std::size_t c, std::string const& os, std::string const& platform,
-    std::function<built_slice const*(resolved_package const&)> const& dep_slice)
-{
-    std::vector<fs::path> out;
-    std::set<std::string> seen;
-    auto const visit = [&](auto& self, resolved_package const& of) -> void {
-        merged_options const& options = of.configurations[c].options;
-        for (recipe_dependency const& d : of.chosen.recipe->dependencies) {
-            if (d.export_symbols || (d.when && !condition_holds(*d.when, options, os, platform))) continue;
-            resolved_package const* dp = r.find(d.library, p.target);
-            if (!dp || !seen.insert(d.library).second) continue;
-            built_slice const* s = dep_slice(*dp);
-            if (!s || s->spec.linkage != "static") continue;
-            for (auto const& [name, lib] : s->output.libraries) {
-                if (binary_kind_of(lib) == binary_kind::archive) out.push_back(lib);
-            }
-            self(self, *dp);
-        }
-    };
-    visit(visit, p);
-    return out;
-}
-
 std::string slashed(fs::path const& p)
 {
     return path_to_utf8(p.generic_u8string());
@@ -477,6 +451,45 @@ std::map<std::string, std::string> read_key(fs::path const& file)
 // ---- result.toml: what build returned, relative to the entry's prefix
 
 }  // namespace
+
+std::set<std::string> detail::exported_libraries(resolved_package const& p, std::size_t c, std::string const& os, std::string const& platform)
+{
+    std::set<std::string> out;
+    merged_options const& options = p.configurations[c].options;
+    for (recipe_dependency const& d : p.chosen.recipe->dependencies) {
+        if (d.export_symbols && (!d.when || condition_holds(*d.when, options, os, platform))) out.insert(d.library);
+    }
+    return out;
+}
+
+std::vector<fs::path> detail::hidden_archives(resolution const& r, resolved_package const& p, std::size_t c, std::string const& os,
+    std::string const& platform, std::function<built_slice const*(resolved_package const&)> const& dep_slice)
+{
+    // what p's own recipe exports, on every path: `export` means something only where the recipe's library is dynamic
+    // (recipe-toml.md 9), so that of a static dependency's recipe on the way is not asked (docs/PLAN.md decision 178)
+    std::set<std::string> const exported = exported_libraries(p, c, os, platform);
+    std::vector<fs::path> out;
+    std::set<std::string> seen;
+    auto const visit = [&](auto& self, resolved_package const& of) -> void {
+        merged_options const& options = of.configurations[c].options;
+        for (recipe_dependency const& d : of.chosen.recipe->dependencies) {
+            if (d.when && !condition_holds(*d.when, options, os, platform)) continue;
+            resolved_package const* dp = r.find(d.library, p.target);
+            if (!dp || !seen.insert(d.library).second) continue;
+            built_slice const* s = dep_slice(*dp);
+            if (!s || s->spec.linkage != "static") continue;
+            if (!exported.contains(d.library)) {
+                for (auto const& [name, lib] : s->output.libraries) {
+                    if (binary_kind_of(lib) == binary_kind::archive) out.push_back(lib);
+                }
+            }
+            // an exported library's own static dependencies are hidden unless p's recipe exports them too
+            self(self, *dp);
+        }
+    };
+    visit(visit, p);
+    return out;
+}
 
 std::vector<std::string> detail::programs_32_bit(fs::path const& sandbox_log)
 {
@@ -993,7 +1006,7 @@ std::vector<std::string> hidden_export_problems(resolution const& r, std::size_t
                 return nullptr;
             };
             if (configuration >= p->configurations.size()) continue;
-            auto const archives = hidden_archives(r, *p, configuration, bp.target, s.spec.platform, dep_slice);
+            auto const archives = detail::hidden_archives(r, *p, configuration, bp.target, s.spec.platform, dep_slice);
             if (archives.empty()) continue;
             std::set<std::string> hidden;
             for (fs::path const& a : archives) {
@@ -2462,6 +2475,13 @@ result<builder::slice_plan> builder::plan_slice(resolved_package const& p, bool 
     }
     if (tools) key["build-tools"] = take(*tools);
     if (!plan.inherited.empty()) key["defines"] = flags_text(plan.inherited);
+    // the libraries a dynamic slice's recipe exports, which its hiding flags leave out (otok-toml.md 5.2, docs/PLAN.md decision
+    // 178); absent when none, so that other slices keep their keys
+    if (!tool && !headers && !building_tools && spec.linkage == "dynamic") {
+        std::string exports;
+        for (std::string const& library : detail::exported_libraries(p, c, os, platform)) exports += (exports.empty() ? "" : ",") + library;
+        if (!exports.empty()) key["exports"] = exports;
+    }
     key["entry"] = building_tools ? "build_tools" : "build";
     // build.lua sees it (slice.is_tool): a library that is a tool too builds its programs there only (recipe-toml.md 13.2)
     if (tool) key["tool"] = "true";
@@ -3000,7 +3020,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         }
         // the static archives inside a dynamic library, hidden in it (otok-toml.md 5.2)
         if (!tool && !headers && !building_tools && spec.linkage == "dynamic") {
-            auto const archives = hidden_archives(r_, p, c, os, platform, [&](resolved_package const& dp) { return find_built(&dp, false); });
+            auto const archives = detail::hidden_archives(r_, p, c, os, platform, [&](resolved_package const& dp) { return find_built(&dp, false); });
             for (std::string& flag : target->hidden_archive_flags(archives, spec)) slice.toolchain.ldflags.push_back(std::move(flag));
         }
         if (!profile->prefix_map_flag.empty() && !headers) {

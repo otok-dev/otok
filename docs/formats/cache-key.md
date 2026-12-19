@@ -64,6 +64,7 @@ The names:
 | `system.<module>` | the version (`pkg-config --modversion`) of each pkg-config module of the build machine the slice takes, those of the recipe's `[system]` whose `when` holds and the modules they require (`recipe-toml.md` 3.3): `system.xcb = 1.17.0`; absent without `[system]` |
 | `dep.<library>`, `tool.<library>`, `build-tools` | the keys of dependencies, tool dependencies and the `build_tools` entry; for a dev slice (`otok-dev-toml.md` 4), `dev:<tree hash of its prefix/>` |
 | `defines` | the defines of the dependencies' products the slice is compiled with (`build-lua-api.md` 4), in their order, as a TOML array (`["LZMA_API_STATIC"]`); absent when empty |
+| `exports` | in a dynamic slice, the libraries its recipe exports (`recipe-toml.md` 9, `export`, those whose `when` holds), sorted, joined with `,`: `sonia-prime`; the slice's link hides the archives of its other static dependencies (`otok-toml.md` 5.2); absent when none |
 | `entry` | `build` or `build_tools` |
 | `tool` | `true` in the slices of a tool package, absent elsewhere: `build.lua` sees it as `slice.is_tool` (`build-lua-api.md` 3), and a library that is a tool too builds its programs there only (`recipe-toml.md` 13.2) |
 
