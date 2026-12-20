@@ -593,6 +593,10 @@ result<std::size_t> clear_low_labels([[maybe_unused]] fs::path const& root)
     fs::path const top = long_path(root);
     if (!fs::exists(top, ec)) return cleared;
     for (auto it = fs::recursive_directory_iterator{top, ec}; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+        // by the name first, from the listing: opening every file of a cache to read its header took hours (decision 181)
+        std::wstring extension = it->path().extension().wstring();
+        for (wchar_t& c : extension) c = static_cast<wchar_t>(std::towlower(c));
+        if (extension != L".exe" && extension != L".com") continue;
         std::error_code fec;
         if (it->is_symlink(fec) || !it->is_regular_file(fec)) continue;
         if (binary_kind_of(it->path()) != binary_kind::pe_other) continue;

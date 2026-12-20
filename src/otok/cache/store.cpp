@@ -78,12 +78,13 @@ result<void> check_layout(fs::path const& root)
 // Windows, once per cache: the programs of slices built in the AppContainer by an earlier otok keep the Low label
 // it left on them (docs/PLAN.md decision 181); cleared in every slice and dev slice, then `labels-cleared` is written.
 // Best effort: what cannot be changed keeps its label, as before.
-void clear_old_labels([[maybe_unused]] fs::path const& root)
+void clear_old_labels([[maybe_unused]] fs::path const& root, [[maybe_unused]] cache_notices const& notices)
 {
 #ifdef _WIN32
     std::error_code ec;
     fs::path const stamp = root / "labels-cleared";
     if (fs::exists(stamp, ec)) return;
+    if (notices.fetching) notices.fetching("clearing the Low integrity label of the programs of the cache's slices, once (docs/PLAN.md decision 181)");
     // builds/<library>/<version>/slices/<key>/prefix and dev/<project>/<slice>/prefix
     auto const prefixes = [&](fs::path const& top, std::vector<std::string_view> const& inner, auto const& each) {
         std::vector<fs::path> level{top};
@@ -526,7 +527,7 @@ result<std::optional<cache_store>> cache_store::open_with(fs::path const& root, 
     if (!fs::exists(root / "CACHEDIR.TAG", ec)) {
         if (auto ok = write_file_atomic(root / "CACHEDIR.TAG", cachedir_tag); !ok) return std::unexpected{ok.error()};
     }
-    clear_old_labels(root);
+    clear_old_labels(root, notices);
     setup->release();
 
     auto s = std::make_unique<state>();

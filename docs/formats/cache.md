@@ -218,7 +218,7 @@ sees these through short drive letters of a device map of otok's own: one for `t
 directory is `<letter>:\<n>\<library>-<slice>\` whatever the sessions building at once, and one for the cache root, through which it is given the prefixes of its
 dependencies, toolchains and resources; `build.log` begins with a line per letter naming its directory. A process of
 the AppContainer leaves the label Low on what it makes, and a program with it runs at Low integrity wherever it is started:
-when the build succeeds, the executables of `prefix/` (PE images other than DLLs) lose a label below Medium before it moves
+when the build succeeds, the executables of `prefix/` (`*.exe` and `*.com` that are PE images other than DLLs) lose a label below Medium before it moves
 into the entry; the slices of an earlier otok lose it once, when the cache is opened, which then writes `labels-cleared`
 (`docs/PLAN.md` decision 181). The label is the file's security, not its contents. The entry is
 created under its lock (6) while the build runs; when the build succeeds it receives:

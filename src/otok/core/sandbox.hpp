@@ -66,7 +66,8 @@ struct sandbox_launch
 // every AppContainer anyway. Elsewhere nothing.
 result<void> grant_sandbox_access(host_sandbox const& host, sandbox_spec const& spec);
 
-// Windows: removes a mandatory label below Medium from the executables (PE images other than DLLs) under `root`; how many
+// Windows: removes a mandatory label below Medium from the executables under `root` (files named *.exe or *.com that are PE
+// images other than DLLs, chosen by name before any is opened); how many
 // it changed. A process of an AppContainer leaves the label Low on every file it makes, and a program whose file has it
 // runs at Low integrity wherever it is started, outside the container too: it and its children cannot write the user's
 // directories (ninja's `.ninja_lock`, cl's objects, cl failing with 0xC0000142; docs/PLAN.md decision 181). Libraries keep
