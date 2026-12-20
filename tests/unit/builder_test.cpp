@@ -37,7 +37,12 @@
 #include "otok/version/constraint.hpp"
 #include "test_util.hpp"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#undef small  // rpcndr.h's, through aclapi.h
+#else
 #include <sys/stat.h>
 #endif
 
@@ -745,38 +750,50 @@ TEST_F(builder_test, reports_failures)
     std::size_t const tail = e.find("the end of the log:\n");
     ASSERT_NE(tail, std::string::npos) << e;
     EXPECT_NE(e.find("step one\n", tail), std::string::npos) << e;
-    EXPECT_EQ(e.find("the work directory is kept"), std::string::npos) << e;
     EXPECT_EQ(entries(slices_of("b", "2.0")), 0u);  // nothing half-built in the cache
     EXPECT_EQ(e.find("building a 1.0"), std::string::npos) << e;  // nothing starts after a failure
 
-    // the whole log is kept, with the key it was built for (cache.md 7.1)
-    EXPECT_NE(e.find("the whole log is in '"), std::string::npos) << e;
+    // the whole work directory is kept, with the key it was built for (cache.md 7.1)
+    EXPECT_NE(e.find("the work directory is kept in '"), std::string::npos) << e;
     std::filesystem::path const failed = cache.path() / "failed";
     auto const kept = [&] {
         std::vector<std::filesystem::path> dirs;
         for (auto const& d : std::filesystem::directory_iterator{failed}) dirs.push_back(d.path());
+        std::ranges::sort(dirs);  // by the time in their names
         return dirs;
     };
+    auto const whole = [](std::filesystem::path const& d) { return std::filesystem::exists(d / "source" / "b.c"); };
     ASSERT_EQ(kept().size(), 1u);
-    std::filesystem::path const log_only = kept().front();
-    EXPECT_EQ(log_only.filename().string().find("b-" + slice + "-"), 0u);
-    EXPECT_NE(read_file(log_only / "build.log").value_or("?").find("step one\n"), std::string::npos);
-    EXPECT_NE(read_file(log_only / "key.txt").value_or("?").find("library = b\n"), std::string::npos);
-    EXPECT_FALSE(std::filesystem::exists(log_only / "source"));
-    std::filesystem::remove_all(failed);
+    std::filesystem::path const first = kept().front();
+    EXPECT_EQ(first.filename().string().find("b-" + slice + "-"), 0u);
+    EXPECT_NE(read_file(first / "build.log").value_or("?").find("step one\n"), std::string::npos);
+    EXPECT_NE(read_file(first / "key.txt").value_or("?").find("library = b\n"), std::string::npos);
+    EXPECT_TRUE(whole(first));
 
-    // the whole work directory, by config.toml or for one run
+    // the next failure of the slice keeps its work directory, the earlier ones their logs and keys only (docs/PLAN.md
+    // decision 185); a slice of another name keeps its own
+    std::filesystem::create_directories(failed / ("b-" + slice + "-debug-20260101-000000") / "source");
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_TRUE(std::filesystem::exists(failed / ("b-" + slice + "-debug-20260101-000000") / "source"));
+    std::filesystem::remove_all(failed / ("b-" + slice + "-debug-20260101-000000"));
+    ASSERT_EQ(kept().size(), 2u);
+    EXPECT_FALSE(whole(kept()[0]));
+    EXPECT_TRUE(std::filesystem::exists(kept()[0] / "build.log"));
+    EXPECT_TRUE(std::filesystem::exists(kept()[0] / "key.txt"));
+    EXPECT_FALSE(std::filesystem::exists(kept()[0] / "prefix"));
+    EXPECT_TRUE(whole(kept()[1]));
+
+    // every one, by config.toml or for one run
     env["OTOK_KEEP_BUILD_DIRS"] = "1";
     EXPECT_EQ(run({"install"}), 1);
     env.erase("OTOK_KEEP_BUILD_DIRS");
-    EXPECT_NE(err.str().find("the work directory is kept in '"), std::string::npos) << err.str();
     EXPECT_EQ(run({"install", "--keep-build-dirs"}), 1);
-    EXPECT_NE(err.str().find("the work directory is kept in '"), std::string::npos) << err.str();
-    ASSERT_EQ(kept().size(), 2u);
-    for (std::filesystem::path const& d : kept()) {
-        EXPECT_EQ(d.filename().string().find("b-" + slice + "-"), 0u);
-        EXPECT_TRUE(std::filesystem::exists(d / "source" / "b.c"));
-        EXPECT_TRUE(std::filesystem::exists(d / "key.txt"));
+    ASSERT_EQ(kept().size(), 4u);
+    EXPECT_FALSE(whole(kept()[0]));
+    for (std::size_t i = 1; i < 4; ++i) {
+        EXPECT_EQ(kept()[i].filename().string().find("b-" + slice + "-"), 0u);
+        EXPECT_TRUE(whole(kept()[i])) << kept()[i];
+        EXPECT_TRUE(std::filesystem::exists(kept()[i] / "key.txt"));
     }
 }
 
@@ -1510,6 +1527,77 @@ TEST_F(builder_test, tool_dependencies_and_build_tools)
     EXPECT_NE(out.str().find("slices: 3 (0 from the cache)\n"), std::string::npos) << out.str();
     EXPECT_EQ(entries(slices_of("a", "1.0")), 2u);  // build_tools and build
 }
+
+#ifdef _WIN32
+
+namespace {
+
+// Whether `file` carries a label below Medium, as a process of an AppContainer leaves on what it makes; and sets one.
+bool low_label_of(std::filesystem::path const& file)
+{
+    PACL sacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (::GetNamedSecurityInfoW(file.c_str(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, &sacl, &descriptor) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool low = false;
+    for (DWORD i = 0; sacl && i < sacl->AceCount; ++i) {
+        ACE_HEADER* ace = nullptr;
+        if (!::GetAce(sacl, i, reinterpret_cast<LPVOID*>(&ace)) || ace->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+        auto const sid = static_cast<PSID>(&reinterpret_cast<SYSTEM_MANDATORY_LABEL_ACE*>(ace)->SidStart);
+        low = *::GetSidSubAuthority(sid, *::GetSidSubAuthorityCount(sid) - 1u) < SECURITY_MANDATORY_MEDIUM_RID;
+    }
+    ::LocalFree(descriptor);
+    return low;
+}
+
+bool set_low_label(std::filesystem::path const& file)
+{
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NW;;;LW)", SDDL_REVISION_1, &descriptor, nullptr)) return false;
+    PACL sacl = nullptr;
+    BOOL present = FALSE, defaulted = FALSE;
+    bool const ok = ::GetSecurityDescriptorSacl(descriptor, &present, &sacl, &defaulted)
+                    && ::SetNamedSecurityInfoW(const_cast<wchar_t*>(file.c_str()), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr,
+                           nullptr, sacl) == ERROR_SUCCESS;
+    ::LocalFree(descriptor);
+    return ok;
+}
+
+}  // namespace
+
+// docs/PLAN.md decision 185: the programs of a tool slice of the cache lose a Low label before a build outside the
+// AppContainer runs them; other files keep theirs
+TEST_F(builder_test, clears_low_labels_of_tools_run_outside_the_sandbox)
+{
+    write_recipe("gen", "1.0",
+        "function build(slice)\n    otok.write(slice.prefix .. '/bin/gen', 'generator')\n"
+        "    otok.write(slice.prefix .. '/lib/libgen.a', '!<arch>\\n')\n"
+        "    return { libraries = { gen = slice.prefix .. '/lib/libgen.a' }, headers = slice.prefix }\nend\n");
+    std::string const tool_dep = "[tool-deps.gen]\nversion = \">= 1\"\ndefault-recipe = \"p/gen\"\n";
+    write_recipe("a", "1.0", build_lua("a"), tool_dep);
+    project.write("otok.toml", manifest + "[tool-deps.gen]\nrecipe = { path = \"recipes/gen\" }\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    ASSERT_EQ(entries(slices_of("gen", "1.0")), 1u);
+    std::filesystem::path const prefix = std::filesystem::directory_iterator{slices_of("gen", "1.0")}->path() / "prefix";
+    // as the AppContainer would have left them: a program and a text
+    std::filesystem::path const program = prefix / "bin" / "gen.exe";
+    std::filesystem::copy_file(path_from_utf8(OTOK_TEST_CHILD), program);
+    ASSERT_TRUE(set_low_label(program));
+    ASSERT_TRUE(set_low_label(prefix / "bin" / "gen"));
+    // a's slice built again, gen's taken from the cache: in the AppContainer (builder_test builds in it on Windows) the
+    // label stays, harming nothing; outside it, cleared
+    write_recipe("a", "1.0", build_lua("a", "    otok.log('again')\n"), tool_dep);
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_TRUE(low_label_of(program));
+    write_recipe("a", "1.0", build_lua("a", "    otok.log('once more')\n"), tool_dep);
+    ASSERT_EQ(run({"install", "--no-sandbox"}), 0) << err.str();
+    EXPECT_NE(err.str().find("building a 1.0"), std::string::npos) << err.str();
+    EXPECT_FALSE(low_label_of(program)) << err.str();
+    EXPECT_TRUE(low_label_of(prefix / "bin" / "gen"));
+}
+
+#endif
 
 // a tool dependency asked for dynamic, whose recipe builds no static library (otok-toml.md 7, docs/PLAN.md decision 158)
 TEST_F(builder_test, tool_dependencies_asked_for_dynamic)

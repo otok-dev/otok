@@ -170,7 +170,7 @@ option_spec const frozen_option{"frozen", 0, "", "--locked and --offline togethe
 option_spec const allow_advisory_option{"allow-advisory", 0, "ID,...", "Install versions with these withdrawn or security advisories all the same"};
 // What a build shows (docs/PLAN.md decision 59).
 option_spec const verbose_option{"verbose", 'v', "", "Show what each slice builds with and the commands it runs; -vv: their output too, one slice at a time", true};
-option_spec const keep_build_dirs_option{"keep-build-dirs", 0, "", "Keep the whole work directory of a failed build in the cache (failed/), not only its log"};
+option_spec const keep_build_dirs_option{"keep-build-dirs", 0, "", "Keep the work directories of every failed build in the cache (failed/), not only of the last failure of each slice"};
 option_spec const no_sandbox_option{"no-sandbox", 0, "", "Build without the sandbox, unisolated: on a host that has none, or for a tool the sandbox stops"};
 option_spec const no_virtual_paths_option{"no-virtual-paths", 0, "",
     "Windows: build processes see the real, long paths of the cache and the work directories, not short drive letters"};

@@ -15,7 +15,9 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <mutex>
 #include <optional>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -371,10 +373,37 @@ void relocate_pkg_config(fs::path const& prefix)
     }
 }
 
-// Keeps what a failed build leaves for inspection in `failed/<name>-<time>/` (cache.md 7.1): the whole work
-// directory, or its log only, with the key it was built for. What to add to the message; the kept log in `kept_log`.
+// Whether `file` is what a failure keeps beside its work directory: logs and the key (cache.md 7.1).
+bool kept_beside(std::string const& file)
+{
+    return file == "key.txt" || file == "sandbox.log" || file.ends_with(".log");
+}
+
+// Leaves only the logs and keys in the earlier failures of `name` kept in `failed`: one work directory per slice, that
+// of its last failure (docs/PLAN.md decision 185). Directories `<name>-<YYYYmmdd-HHMMSS>[-<n>]` alone, so that the
+// `-debug` slice of the same name is not one of them.
+void drop_earlier_work(fs::path const& failed, std::string const& name)
+{
+    std::error_code ec;
+    static std::regex const stamp{R"(\d{8}-\d{6}(-\d+)?)"};
+    for (auto it = fs::directory_iterator{long_path(failed), ec}; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+        std::string const dir = path_to_utf8(it->path().filename());
+        std::error_code dec;
+        if (!dir.starts_with(name + "-") || !std::regex_match(dir.substr(name.size() + 1), stamp) || !it->is_directory(dec)) continue;
+        for (auto in = fs::directory_iterator{it->path(), dec}; !dec && in != fs::directory_iterator{}; in.increment(dec)) {
+            std::error_code rec;
+            if (in->is_regular_file(rec) && kept_beside(path_to_utf8(in->path().filename()))) continue;
+            fs::remove_all(in->path(), rec);
+        }
+    }
+}
+
+// Keeps what a failed build leaves for inspection in `failed/<name>-<time>/` (cache.md 7.1): the whole work directory
+// with the key it was built for, the earlier failures of the slice keeping their logs only unless `keep_all`
+// (keep-build-dirs); the log alone when `whole` is false (a dev slice, whose work directory stays where it is). What to
+// add to the message; the kept log in `kept_log`.
 std::string keep_failure(cache_store const& cache, fs::path const& work, fs::path const& log, std::string const& key, std::string const& name,
-    bool whole, bool remove_work = true, fs::path* kept_log = nullptr)
+    bool whole, bool keep_all, bool remove_work = true, fs::path* kept_log = nullptr)
 {
     std::error_code ec;
     // a second failure within the second: "-2"
@@ -382,6 +411,7 @@ std::string keep_failure(cache_store const& cache, fs::path const& work, fs::pat
     for (int n = 2; fs::exists(long_path(kept), ec); ++n) kept.replace_filename(name + "-" + timestamp() + "-" + std::to_string(n));
     fs::create_directories(long_path(kept.parent_path()), ec);
     if (whole) {
+        if (!keep_all) drop_earlier_work(kept.parent_path(), name);
         rename_path(work, kept, ec);
         if (!ec) {
             std::ofstream{long_path(kept / "key.txt"), std::ios::binary} << key;
@@ -2255,7 +2285,7 @@ result<void> builder::prepare_sources(resolved_package const& p, built_package& 
         std::ofstream{log, std::ios::binary};
         auto failed = [&](std::string const& message) -> result<void> {
             std::string const tail = log_tail(log, 30);
-            std::string const kept = keep_failure(cache_, work, log, text, p.library + "-sources", settings_.keep_build_dirs);
+            std::string const kept = keep_failure(cache_, work, log, text, p.library + "-sources", true, settings_.keep_build_dirs);
             return fail(label + ": " + message + (tail.empty() ? "" : "\nthe end of the log:\n" + tail) + kept);
         };
         if (auto ok = copy_tree(inputs.source, work / "source"); !ok) return failed("cannot copy the source: " + ok.error().message);
@@ -2852,6 +2882,21 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
     fs::path const script = inputs.recipe_dir / "build.lua";
     std::string const script_label = p.library + "/build.lua";
     if (tools) slice.tools_prefix = builds_drive_.empty() ? tools->entry / "prefix" : virtual_drives::to_virtual(tools->entry / "prefix");
+    // the programs of the cache this build may run, run outside the AppContainer: one made in it keeps the Low label the
+    // container left, and runs at Low integrity, refused the work directory (docs/PLAN.md decisions 181, 185); in it, the
+    // label harms nothing and stays
+    if (settings_.isolation != build_isolation::sandbox || settings_.sandbox.kind != host_sandbox::mechanism::appcontainer) {
+        for (fs::path const& e : used_entries) {
+            {
+                std::lock_guard const lock{mutex_};
+                if (!label_checked_.insert(e).second) continue;
+            }
+            if (auto ok = clear_low_labels(e / "prefix"); !ok) {
+                say("warning: " + ok.error().message + "\n  such a program runs at Low integrity outside the sandbox and may be refused writes; in an elevated prompt: icacls \""
+                    + path_to_utf8(plain_path(e / "prefix")) + "\\*\" /setintegritylevel medium /T");
+            }
+        }
+    }
 
     report_slice(slice_event::kind::building, 0);
     // its line, said by the build that builds it, below (on a terminal the slice is shown below the lines while it builds,
@@ -2979,7 +3024,7 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             }
             if (!failed_hint.empty()) message += "\n" + failed_hint;
             // a dev slice's work directory stays as the failure left it
-            message += keep_failure(cache_, work, log, text, work_name, settings_.keep_build_dirs && !dev, !dev, &failed_log);
+            message += keep_failure(cache_, work, log, text, work_name, !dev, settings_.keep_build_dirs, !dev, &failed_log);
             return fail(label + " for " + slice_label(spec) + ": " + message);
         };
         // the AppContainer's entry given while the work directory is empty, so what is made in it inherits the entry: given
@@ -3752,11 +3797,6 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         // before the prefix moves: an entry whose result.toml would be damaged is never made (cache.md 6.2)
         auto const result_text = detail::write_result(*built, slice.prefix, slice.virtual_paths);
         if (!result_text) return failed(result_text.error().message);
-        // the programs the AppContainer made run at Low integrity wherever they are started, outside it too: Medium
-        // again before anything runs them (docs/PLAN.md decision 181)
-        if (settings_.isolation == build_isolation::sandbox && settings_.sandbox.kind == host_sandbox::mechanism::appcontainer) {
-            if (auto ok = clear_low_labels(virtual_drives::to_real(slice.prefix)); !ok) return failed(ok.error().message);
-        }
         if (dev) {
             // the entry is the work directory, last used now (cache.md 9)
             std::ofstream{base / "result.toml", std::ios::binary} << *result_text;

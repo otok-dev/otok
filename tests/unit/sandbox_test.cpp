@@ -17,6 +17,12 @@
 #include "otok/core/sandbox.hpp"
 #include "test_util.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#endif
+
 using namespace otok;
 
 TEST(sandbox, writes_the_seatbelt_profile)
@@ -285,6 +291,86 @@ TEST(sandbox, confines_processes)
         cleared = clear_low_labels(root / "work");
         ASSERT_TRUE(cleared) << cleared.error().message;
         EXPECT_EQ(*cleared, 0u);
+    }
+    // where the DACL gives the user Modify alone, without WRITE_OWNER, which a label needs (a non-system drive's default
+    // ACL, Administrators deny-only under UAC): the owner grants it itself for the moment and puts the DACL back as it was
+    // (decision 185)
+    {
+        std::filesystem::path const modify = root / "modify";
+        std::filesystem::create_directories(modify);
+        std::wstring const sddl = L"D:P(A;OICI;0x1301bf;;;AU)(A;OICI;FA;;;" + path_from_utf8(host.container).wstring() + L")";
+        PSECURITY_DESCRIPTOR protected_sd = nullptr;
+        ASSERT_TRUE(::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &protected_sd, nullptr));
+        PACL modify_dacl = nullptr;
+        BOOL present = FALSE, defaulted = FALSE;
+        ASSERT_TRUE(::GetSecurityDescriptorDacl(protected_sd, &present, &modify_dacl, &defaulted));
+        ASSERT_EQ(::SetNamedSecurityInfoW(const_cast<wchar_t*>(modify.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                      nullptr, nullptr, modify_dacl, nullptr),
+            static_cast<DWORD>(ERROR_SUCCESS));
+        ::LocalFree(protected_sd);
+        std::filesystem::path const copy = modify / "copy.exe";
+        EXPECT_EQ(run({path_to_utf8(child), "copy-self", path_to_utf8(copy)}), "copied\n");
+        // as under UAC whoever runs the tests (an elevated administrator over ssh on win-build): the user owns the file, and
+        // its token has no privilege (SeRestore, SeTakeOwnership give WRITE_OWNER) and Administrators for denying only
+        HANDLE process_token = nullptr;
+        ASSERT_TRUE(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_IMPERSONATE, &process_token));
+        alignas(TOKEN_USER) char user[256];
+        DWORD user_size = sizeof user;
+        ASSERT_TRUE(::GetTokenInformation(process_token, TokenUser, user, user_size, &user_size));
+        ASSERT_EQ(::SetNamedSecurityInfoW(const_cast<wchar_t*>(copy.c_str()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                      reinterpret_cast<TOKEN_USER*>(user)->User.Sid, nullptr, nullptr, nullptr),
+            static_cast<DWORD>(ERROR_SUCCESS));
+        SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+        PSID administrators = nullptr;
+        ASSERT_TRUE(::AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &administrators));
+        SID_AND_ATTRIBUTES denied{administrators, 0};
+        HANDLE filtered = nullptr;
+        BOOL const made = ::CreateRestrictedToken(process_token, DISABLE_MAX_PRIVILEGE, 1, &denied, 0, nullptr, 0, nullptr, &filtered);
+        ::FreeSid(administrators);
+        ::CloseHandle(process_token);
+        ASSERT_TRUE(made);
+        ASSERT_TRUE(::ImpersonateLoggedOnUser(filtered));
+        struct reverted
+        {
+            HANDLE token;
+            ~reverted()
+            {
+                ::RevertToSelf();
+                ::CloseHandle(token);
+            }
+        } const as_filtered{filtered};
+        // the case: WRITE_OWNER refused
+        HANDLE const owner = ::CreateFileW(copy.c_str(), WRITE_OWNER, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        DWORD const refused = owner == INVALID_HANDLE_VALUE ? ::GetLastError() : ERROR_SUCCESS;
+        if (owner != INVALID_HANDLE_VALUE) ::CloseHandle(owner);
+        EXPECT_EQ(refused, static_cast<DWORD>(ERROR_ACCESS_DENIED));
+        auto const dacl_text = [&] {
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            PACL dacl = nullptr;
+            if (::GetNamedSecurityInfoW(copy.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS) return std::wstring{};
+            LPWSTR text = nullptr;
+            std::wstring out;
+            if (::ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &text, nullptr)) {
+                out = text;
+                ::LocalFree(text);
+            }
+            ::LocalFree(sd);
+            return out;
+        };
+        std::wstring const before = dacl_text();
+        EXPECT_FALSE(before.empty());
+        auto const outside = [&] {
+            process_spec s{{path_to_utf8(copy), "write", path_to_utf8(root / "outside-2.txt")}, env, root / "work", root / "work" / "log.txt", true};
+            auto const exit = run_process(s);
+            EXPECT_TRUE(exit) << exit.error().message;
+            return exit ? exit->output : std::string{"?"};
+        };
+        EXPECT_EQ(outside(), "5\n");
+        auto const cleared = clear_low_labels(modify);
+        ASSERT_TRUE(cleared) << cleared.error().message;
+        EXPECT_EQ(*cleared, 1u);
+        EXPECT_EQ(outside(), "written\n");
+        EXPECT_EQ(path_to_utf8(std::filesystem::path{dacl_text()}), path_to_utf8(std::filesystem::path{before}));
     }
     // what the container was refused (the escape, the secret, the profile) is noted in the work directory
     EXPECT_TRUE(std::filesystem::exists(root / "work" / "sandbox.log"));

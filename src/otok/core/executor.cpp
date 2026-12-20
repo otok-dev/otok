@@ -14,11 +14,6 @@ namespace {
 
 using namespace std::chrono_literals;
 
-// How long tokens lie unused in a slice's jobserver before they go back, and how long the slice is then not
-// offered another.
-constexpr auto idle_grace = 200ms;
-constexpr auto probe_pause = 1s;
-
 // The task running on this thread: its broker, its priority, whether it holds its job.
 struct running_task
 {
@@ -69,7 +64,33 @@ job_broker::~job_broker()
 
 bool job_broker::waiter_first(job_priority p) const
 {
-    return std::ranges::none_of(waiting_, [&](job_priority const& w) { return w.before(p); });
+    return std::ranges::none_of(waiting_, [&](waiter const* w) { return w->queues && w->priority.before(p); });
+}
+
+bool job_broker::reclaim_locked(job_priority p, std::int64_t n)
+{
+    if (free_ >= n) return true;
+    std::vector<lease*> after;
+    for (lease* l : leases_) {
+        if (l->idle > 0 && p.before(l->priority_)) after.push_back(l);
+    }
+    // the last first
+    std::ranges::sort(after, [](lease const* a, lease const* b) { return b->priority_.before(a->priority_); });
+    for (lease* l : after) {
+        while (free_ < n && l->idle > 0) {
+            if (!l->server_.try_acquire(std::chrono::milliseconds{0})) {
+                l->idle = 0;    // its clients took the rest
+                l->took = true;
+                break;
+            }
+            --l->idle;
+            --l->given;
+            ++free_;
+            l->reclaimed = true;
+        }
+        if (free_ >= n) break;
+    }
+    return free_ >= n;
 }
 
 bool job_broker::wanted_before_locked(job_priority p) const
@@ -86,13 +107,15 @@ bool job_broker::wanted_before(job_priority p)
 bool job_broker::take(job_priority p, std::chrono::milliseconds timeout)
 {
     std::unique_lock lock{m_};
-    waiting_.push_back(p);
+    waiter const self{p};
+    waiting_.push_back(&self);
     bool const got = changed_.wait_for(lock, timeout, [&] {
-        // the first of the waiting tasks, and no slice before it using all its tokens
-        return free_ > 0 && waiter_first(p)
-            && std::ranges::none_of(leases_, [&](lease const* l) { return l->wants && l->priority_.before(p); });
+        // the first of the waiting tasks, and no slice before it using all its tokens; a job free, or unused in the
+        // jobserver of a slice after it
+        return waiter_first(p) && std::ranges::none_of(leases_, [&](lease const* l) { return l->wants && l->priority_.before(p); })
+            && reclaim_locked(p, 1);
     });
-    waiting_.erase(std::ranges::find_if(waiting_, [&](job_priority const& w) { return w.weight == p.weight && w.order == p.order; }));
+    std::erase(waiting_, &self);
     if (got) --free_;
     lock.unlock();
     changed_.notify_all();  // the next waiting task may be first now
@@ -159,8 +182,10 @@ std::int64_t job_broker::lease::hold(std::int64_t most)
     std::int64_t const least = std::clamp<std::int64_t>((broker_.jobs_ + 1) / 2 - 1, 0, std::max<std::int64_t>(most, 0));
     std::function<void(bool, std::string const&)> told;
     std::unique_lock lock{broker_.m_};
+    // the jobs unused in the jobservers of slices after it are taken at once; those of slices before it come with the
+    // next look (lay_out_locked), which keeps them free for it
     auto const can_start = [&](std::int64_t lent) {
-        return broker_.free_ >= least + lent && !broker_.wanted_before_locked(priority_);
+        return !broker_.wanted_before_locked(priority_) && broker_.reclaim_locked(priority_, least + lent);
     };
     if (least > 0 && !can_start(0)) {
         // the task's job goes to others meanwhile; nothing is kept for it, so the jobs that end go on to other tasks
@@ -175,7 +200,11 @@ std::int64_t job_broker::lease::hold(std::int64_t most)
         broker_.changed_.notify_all();
         if (t && t->notice) t->notice(true, {});
         lock.lock();
+        // tasks after it may take the jobs meanwhile (decision 123): it does not queue them
+        waiter const self{priority_, least + lent, false};
+        broker_.waiting_.push_back(&self);
         broker_.changed_.wait(lock, [&] { return can_start(lent); });
+        std::erase(broker_.waiting_, &self);
         if (t) {
             --broker_.free_;
             t->holding = true;
@@ -183,7 +212,7 @@ std::int64_t job_broker::lease::hold(std::int64_t most)
         }
     }
     std::int64_t n = 0;
-    while (n < most && broker_.free_ > 0 && (n < least || !broker_.wanted_before_locked(priority_))) {
+    while (n < most && (n < least || !broker_.wanted_before_locked(priority_)) && broker_.reclaim_locked(priority_, 1)) {
         --broker_.free_;
         ++n;
     }
@@ -207,17 +236,27 @@ void job_broker::lease::put_back(std::int64_t n)
 
 void job_broker::lease::set_running(bool now, bool with_clients)
 {
-    std::lock_guard lock{broker_.m_};
-    running = now;
-    clients = now && with_clients;
-    if (now) return;
-    // its clients are gone: the tokens they gave back are free at once
-    wants = false;
-    while (server_.try_acquire(std::chrono::milliseconds{0})) {
-        --given;
-        ++broker_.free_;
+    {
+        std::lock_guard lock{broker_.m_};
+        running = now;
+        clients = now && with_clients;
+        took = false;
+        offered = false;
+        if (now) {
+            // the unused jobs in its jobserver before its tools start: ninja looks for them at its start, and then
+            // only as a command of it ends (docs/PLAN.md decision 186)
+            if (clients) broker_.lay_out_locked();
+        } else {
+            // its clients are gone: the tokens they gave back are free at once
+            wants = false;
+            reclaimed = false;
+            while (server_.try_acquire(std::chrono::milliseconds{0})) {
+                --given;
+                ++broker_.free_;
+            }
+            idle = 0;
+        }
     }
-    idle_since = {};
     broker_.changed_.notify_all();
 }
 
@@ -227,66 +266,104 @@ std::int64_t job_broker::lease::in_use()
     return given - idle;
 }
 
+void job_broker::lay_out_locked()
+{
+    // every unused token back: those lying in the jobservers, which their clients have not taken since the last look
+    std::vector<std::int64_t> left(leases_.size());
+    for (std::size_t i = 0; i < leases_.size(); ++i) {
+        lease* const l = leases_[i];
+        std::int64_t d = 0;
+        while (l->server_.try_acquire(std::chrono::milliseconds{0})) ++d;
+        l->given -= d;
+        free_ += d;
+        left[i] = d;
+        // a client of the jobserver that took every token laid out for it wants more, as does one never offered any;
+        // ninja takes them only as it starts an edge, so tokens it leaves are no sign that it will not want them. One
+        // never taking any is a step without the jobserver's clients, such as CMake's configure, though MAKEFLAGS is
+        // in its environment.
+        bool const clients = l->running && l->clients && l->held == 0;
+        if (d < l->idle) l->took = true;
+        if (l->idle > 0) l->offered = true;
+        l->wants = clients && d == 0 && !l->reclaimed && (l->took || !l->offered);
+        l->reclaimed = false;
+        l->idle = 0;
+    }
+    auto const lays = [](lease const* l) { return l->running && l->clients && l->held == 0; };
+    auto const first = [](job_priority a, job_priority b) { return a.before(b); };
+
+    // a job for each, in their order: the slices wanting more and the tasks and tools waiting for jobs, which keep theirs
+    // free
+    struct claim
+    {
+        job_priority priority;
+        lease* to = nullptr;
+        std::int64_t need = 0;
+    };
+    std::vector<claim> claims;
+    for (lease* l : leases_) {
+        if (l->wants) claims.push_back({l->priority_, l, 1});
+    }
+    for (waiter const* w : waiting_) claims.push_back({w->priority, nullptr, w->need});
+    std::ranges::stable_sort(claims, first, &claim::priority);
+    std::int64_t kept = 0;     // of free_, for the waiting
+    auto const spare = [&] { return free_ - kept; };
+    for (claim const& c : claims) {
+        if (spare() <= 0) break;
+        if (c.to) {
+            ++c.to->idle;
+            ++c.to->given;
+            --free_;
+        } else {
+            kept += std::min(c.need, spare());
+        }
+    }
+    // one kept in each other slice whose clients took tokens, for it to find as it starts its next edge
+    std::vector<lease*> order;
+    for (lease* l : leases_) {
+        if (lays(l)) order.push_back(l);
+    }
+    std::ranges::stable_sort(order, first, &lease::priority_);
+    for (lease* l : order) {
+        if (spare() <= 0) break;
+        if (l->wants || !l->took) continue;
+        ++l->idle;
+        ++l->given;
+        --free_;
+    }
+    // the rest, a job at a time, to the slice with the fewest: of those that want more, or, when none does, of all; those
+    // that want nothing get back what they left first
+    bool const wanting = std::ranges::any_of(order, [](lease const* l) { return l->wants; });
+    if (!wanting) {
+        for (lease* l : order) {
+            std::size_t const i = static_cast<std::size_t>(std::ranges::find(leases_, l) - leases_.begin());
+            std::int64_t const back = std::min(left[i] - l->idle, spare());
+            if (back <= 0) continue;
+            l->idle += back;
+            l->given += back;
+            free_ -= back;
+        }
+    }
+    while (spare() > 0) {
+        lease* fewest = nullptr;
+        for (lease* l : order) {   // in their order: the first of those with as many
+            if (wanting && !l->wants) continue;
+            if (!fewest || l->given < fewest->given) fewest = l;
+        }
+        if (!fewest) break;
+        ++fewest->idle;
+        ++fewest->given;
+        --free_;
+    }
+    for (lease* l : leases_) {
+        for (std::int64_t i = 0; i < l->idle; ++i) l->server_.release();
+    }
+}
+
 void job_broker::tick()
 {
     {
         std::lock_guard lock{m_};
-        auto const now = std::chrono::steady_clock::now();
-        for (lease* l : leases_) {
-            // the tokens lying in its jobserver; its clients cannot take them meanwhile, they wait
-            l->idle = 0;
-            while (l->server_.try_acquire(0ms)) ++l->idle;
-            if (l->idle == 0) {
-                l->idle_since = {};
-            } else if (l->idle_since == std::chrono::steady_clock::time_point{}) {
-                l->idle_since = now;
-            }
-            if (l->idle > 0 && now - l->idle_since >= idle_grace) {
-                free_ += l->idle;
-                l->given -= l->idle;
-                l->idle = 0;
-                l->idle_since = {};
-                l->probe_after = now + probe_pause;
-            }
-            l->wants = l->running && l->clients && l->idle == 0 && l->held == 0 && now >= l->probe_after;
-        }
-        std::vector<lease*> order = leases_;
-        std::ranges::sort(order, [](lease const* a, lease const* b) { return a->priority_.before(b->priority_); });
-        // a token from those after it, which they gave back as a compilation ended
-        auto const from_after = [&](job_priority p) -> lease* {
-            for (auto it = order.rbegin(); it != order.rend() && p.before((*it)->priority_); ++it) {
-                if ((*it)->idle > 0) return *it;
-            }
-            return nullptr;
-        };
-        for (lease* l : order) {
-            if (!l->wants || !waiter_first(l->priority_)) continue;  // a task before it takes the free job in take()
-            if (free_ > 0) {
-                --free_;
-            } else if (lease* other = from_after(l->priority_)) {
-                --other->idle;
-                --other->given;
-            } else {
-                continue;
-            }
-            ++l->given;
-            ++l->idle;
-        }
-        // a task waiting for a job while none is free: the next token of a slice after it
-        if (free_ == 0 && !waiting_.empty()) {
-            job_priority first = waiting_.front();
-            for (job_priority const& w : waiting_) {
-                if (w.before(first)) first = w;
-            }
-            if (lease* other = from_after(first)) {
-                --other->idle;
-                --other->given;
-                ++free_;
-            }
-        }
-        for (lease* l : leases_) {
-            for (std::int64_t i = 0; i < l->idle; ++i) l->server_.release();
-        }
+        lay_out_locked();
     }
     changed_.notify_all();
 }

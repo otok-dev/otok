@@ -497,6 +497,7 @@ private:
     std::map<std::string, std::string> source_hashes_;  // package key → the tree hash of its local source, once
     std::set<std::string> fetched_;                     // package keys whose inputs settings_.fetch gave
     std::map<std::string, std::string> work_names_;     // work directory name → the key hash first building there
+    std::set<std::filesystem::path> label_checked_;     // the entries whose programs lost a Low label (docs/PLAN.md decision 185)
     std::mutex fetch_mutex_;
     std::mutex push_mutex_;
     std::vector<std::thread> pushes_;                   // uploads under way, joined when the build ends

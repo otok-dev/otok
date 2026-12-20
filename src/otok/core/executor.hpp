@@ -39,9 +39,13 @@ struct job_priority
 // The jobs of the machine (docs/PLAN.md decision 61): `jobs` of them, given to tasks and to the build tools they run.
 // - A task holds one job while it runs; between its commands it gives it back when a task before it wants one
 //   (job_boundary), so the jobs of tasks that wait or configure go to the one first.
-// - Each slice has a jobserver of its own (a lease), which the broker fills, a token at a time, while all its tokens
-//   are in use, and empties of the tokens that lie unused in it, for 200 ms; when no job is free, a slice before others
-//   takes the tokens they give back as their compilations end.
+// - Each slice has a jobserver of its own (a lease). The jobs nobody uses lie in the jobservers of the slices whose
+//   commands run with the jobserver (docs/PLAN.md decision 186): ninja takes tokens only as it starts an edge, at its
+//   start and as a command ends, never while it waits. A look, twenty times a second and as a command starts, takes every
+//   unused token and lays them out again: a job for each waiting task and slice that took all it had (or was never
+//   offered any), in their order, one kept in each other slice whose clients took tokens during the command (not in
+//   CMake's configure, which never takes any), the rest to those that took all theirs, the fewest first (else back where they lay).
+//   A task or a tool without the jobserver takes the unused tokens of slices after it at once.
 // - A task starts when a job is free and nothing before it wants one.
 // Executors sharing a broker (the builds of `otok publish`) run as many jobs together as one would.
 class job_broker
@@ -79,13 +83,14 @@ public:
         jobserver server_;
         job_priority priority_;
         std::int64_t given = 0;         // its tokens: in its jobserver or taken by its clients
-        std::int64_t idle = 0;          // in its jobserver, at the last look
+        std::int64_t idle = 0;          // in its jobserver: laid there at the last look, less what was taken back since
         std::int64_t held = 0;          // of `given`, held for a tool without the jobserver
-        bool wants = false;             // every token in use at the last look
+        bool wants = false;             // its clients took every token laid out for it before the last look
+        bool reclaimed = false;         // tokens taken back from its jobserver since the last look
+        bool took = false;              // its clients took tokens during this command: not a configure step
+        bool offered = false;           // tokens lay in its jobserver at a look during this command
         bool running = false;           // a command of the slice runs
         bool clients = false;           // and it has the jobserver
-        std::chrono::steady_clock::time_point idle_since{};
-        std::chrono::steady_clock::time_point probe_after{};
     };
 
     // `dir`: where the fifos of slices are (unused on Windows). `ticking`: a thread fills and empties the
@@ -104,22 +109,32 @@ public:
     // Whether anything before `p` waits for a job: a task, or a slice whose tokens are all in use.
     bool wanted_before(job_priority p);
 
-    // A jobserver for a slice of priority `p`, empty at first.
+    // A jobserver for a slice of priority `p`, empty until a command of it runs.
     result<std::unique_ptr<lease>> attach(job_priority p);
 
     // An order for a task that becomes ready: those ready earlier come first.
     std::uint64_t next_order();
 
-    // One look at the leases: their unused tokens back, tokens to those using all theirs.
+    // One look at the leases: their unused tokens taken and laid out again.
     void tick();
 
     // The jobs not given, for tests.
     std::int64_t free_jobs();
 
 private:
+    // A task in take() (`queues`: tasks after it wait), or a tool without the jobserver waiting for `need` free jobs.
+    struct waiter
+    {
+        job_priority priority;
+        std::int64_t need = 1;
+        bool queues = true;
+    };
+
     void detach(lease& l);
     bool wanted_before_locked(job_priority p) const;
     bool waiter_first(job_priority p) const;   // with m_ held: whether `p` is first of the waiting tasks
+    bool reclaim_locked(job_priority p, std::int64_t n);  // free_ up to `n` from the jobservers of slices after `p`
+    void lay_out_locked();
 
     std::int64_t jobs_;
     std::filesystem::path dir_;
@@ -127,7 +142,7 @@ private:
     std::condition_variable changed_;
     std::int64_t free_;
     std::vector<lease*> leases_;
-    std::vector<job_priority> waiting_;     // the tasks in take()
+    std::vector<waiter const*> waiting_;    // the tasks in take(), the tools waiting in hold()
     std::uint64_t orders_ = 0;
     std::uint64_t names_ = 0;
     bool stop_ = false;

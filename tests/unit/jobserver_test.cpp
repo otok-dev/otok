@@ -301,9 +301,9 @@ TEST(executor, lends_the_job_of_a_waiting_task)
     job_boundary();
 }
 
-// The jobserver of a slice (docs/PLAN.md decision 61): filled a token at a time while its clients use every
-// token, emptied of the tokens they leave unused.
-TEST(job_broker, fills_and_empties_the_jobservers_of_slices)
+// The jobserver of a slice (docs/PLAN.md decisions 61, 186): the jobs nobody uses lie in it while a command with the
+// jobserver runs, however long its clients leave them, and go back as the command ends.
+TEST(job_broker, keeps_the_unused_jobs_in_the_jobservers_of_slices)
 {
     test::temp_dir dir;
     job_broker broker{4, dir.path(), false};
@@ -311,27 +311,161 @@ TEST(job_broker, fills_and_empties_the_jobservers_of_slices)
     ASSERT_TRUE(made) << made.error().message;
     auto& slice = **made;
     broker.tick();
-    EXPECT_EQ(broker.free_jobs(), 4);  // no command runs: it wants nothing
+    EXPECT_EQ(broker.free_jobs(), 4);  // no command runs: it gets nothing
     slice.set_running(true);
-    broker.tick();
-    EXPECT_EQ(broker.free_jobs(), 3);
+    EXPECT_EQ(broker.free_jobs(), 0);  // at once, before its tools start
     EXPECT_EQ(slice.in_use(), 0);
-    ASSERT_TRUE(slice.server().try_acquire(0ms));  // its make takes it
+    ASSERT_TRUE(slice.server().try_acquire(0ms));  // its make takes one
     broker.tick();
-    EXPECT_EQ(broker.free_jobs(), 2);
-    EXPECT_EQ(slice.in_use(), 1);  // the one its make took; the next lies in its jobserver
-    // the one it does not take lies unused, and goes back after a while
-    broker.tick();
-    EXPECT_EQ(broker.free_jobs(), 2);
+    EXPECT_EQ(broker.free_jobs(), 0);
+    EXPECT_EQ(slice.in_use(), 1);
+    // the others lie unused, and stay
     std::this_thread::sleep_for(250ms);
     broker.tick();
-    EXPECT_EQ(broker.free_jobs(), 3);
+    broker.tick();
+    EXPECT_EQ(broker.free_jobs(), 0);
     EXPECT_EQ(slice.in_use(), 1);
-    // the command ends: what it took is back at once
+    // the command ends: everything is back at once
     slice.server().release();
     slice.set_running(false);
     EXPECT_EQ(broker.free_jobs(), 4);
     EXPECT_EQ(slice.in_use(), 0);
+}
+
+// ninja takes tokens only as it starts an edge: at its start and as one of its commands ends, never while it waits
+// (docs/PLAN.md decision 186). It finds every job at its start, and those it does not take wait for its next edge.
+TEST(job_broker, a_client_taking_tokens_at_its_own_moments_finds_them_all)
+{
+    test::temp_dir dir;
+    job_broker broker{8, dir.path(), false};
+    auto made = broker.attach({0, 1});
+    ASSERT_TRUE(made) << made.error().message;
+    auto& slice = **made;
+    slice.set_running(true);
+    // its start: as many edges as tokens; two lie unused while its six commands run
+    for (int i = 0; i < 6; ++i) ASSERT_TRUE(slice.server().try_acquire(0ms)) << i;
+    for (int i = 0; i < 20; ++i) broker.tick();
+    std::this_thread::sleep_for(250ms);
+    broker.tick();
+    EXPECT_EQ(slice.in_use(), 6);
+    // a command ends: its token back, three more edges started
+    slice.server().release();
+    for (int i = 0; i < 3; ++i) ASSERT_TRUE(slice.server().try_acquire(0ms)) << i;
+    EXPECT_FALSE(slice.server().try_acquire(0ms));
+    broker.tick();
+    EXPECT_EQ(slice.in_use(), 8);
+    for (int i = 0; i < 8; ++i) slice.server().release();
+    slice.set_running(false);
+    EXPECT_EQ(broker.free_jobs(), 8);
+}
+
+// Of two slices, the one taking every token gets the unused ones of the other but one, which waits for its next edge.
+TEST(job_broker, gives_the_unused_jobs_to_the_slice_taking_all)
+{
+    test::temp_dir dir;
+    job_broker broker{8, dir.path(), false};
+    auto narrow = broker.attach({0, 1});
+    auto wide = broker.attach({0, 2});
+    ASSERT_TRUE(narrow && wide);
+    (*narrow)->set_running(true);
+    for (int i = 0; i < 2; ++i) ASSERT_TRUE((*narrow)->server().try_acquire(0ms));
+    (*wide)->set_running(true);
+    int took = 0;
+    while ((*wide)->server().try_acquire(0ms)) ++took;
+    EXPECT_EQ(took, 5);
+    EXPECT_TRUE((*narrow)->server().try_acquire(0ms));  // the one kept for it
+    EXPECT_FALSE((*narrow)->server().try_acquire(0ms));
+    broker.tick();
+    EXPECT_EQ((*narrow)->in_use(), 3);
+    EXPECT_EQ((*wide)->in_use(), 5);
+    for (int i = 0; i < 3; ++i) (*narrow)->server().release();
+    (*narrow)->set_running(false);
+    for (int i = 0; i < 5; ++i) (*wide)->server().release();
+    (*wide)->set_running(false);
+    EXPECT_EQ(broker.free_jobs(), 8);
+}
+
+// A step with the jobserver in its environment whose programs take no token (CMake's configure) neither wants more nor
+// keeps one while a slice that takes them wants more.
+TEST(job_broker, a_step_taking_no_tokens_keeps_none)
+{
+    test::temp_dir dir;
+    job_broker broker{4, dir.path(), false};
+    auto compiling = broker.attach({0, 1});
+    auto configuring = broker.attach({0, 2});
+    ASSERT_TRUE(compiling && configuring);
+    (*configuring)->set_running(true);
+    EXPECT_EQ(broker.free_jobs(), 0);   // every job offered to it: it might be ninja at its start
+    broker.tick();
+    EXPECT_EQ(broker.free_jobs(), 0);   // nobody else wants them: they stay
+    (*compiling)->set_running(true);
+    int took = 0;
+    while ((*compiling)->server().try_acquire(0ms)) ++took;
+    EXPECT_EQ(took, 4);
+    EXPECT_FALSE((*configuring)->server().try_acquire(0ms));
+    broker.tick();
+    EXPECT_TRUE(broker.wanted_before({0, 3}));   // the compiling slice took all: it wants more
+    EXPECT_FALSE((*configuring)->server().try_acquire(0ms));
+    EXPECT_EQ((*compiling)->in_use(), 4);
+    // a compilation ends and nothing more is ready: its token goes to it again, none to the configure step
+    (*compiling)->server().release();
+    broker.tick();
+    EXPECT_FALSE((*configuring)->server().try_acquire(0ms));
+    EXPECT_TRUE((*compiling)->server().try_acquire(0ms));
+    for (int i = 0; i < 4; ++i) (*compiling)->server().release();
+    (*compiling)->set_running(false);
+    (*configuring)->set_running(false);
+    EXPECT_EQ(broker.free_jobs(), 4);
+}
+
+// A task takes an unused job of a slice after it at once; one of a slice before it with the next look.
+TEST(job_broker, a_task_takes_the_unused_jobs_of_slices)
+{
+    test::temp_dir dir;
+    job_broker broker{2, dir.path(), false};
+    auto late = broker.attach({0, 5});
+    ASSERT_TRUE(late);
+    (*late)->set_running(true);
+    EXPECT_EQ(broker.free_jobs(), 0);
+    EXPECT_TRUE(broker.take({0, 3}, 0ms));
+    EXPECT_EQ((*late)->in_use(), 0);
+    broker.give();
+    (*late)->set_running(false);
+
+    auto early = broker.attach({0, 1});
+    ASSERT_TRUE(early);
+    (*early)->set_running(true);
+    EXPECT_FALSE(broker.take({0, 3}, 0ms));
+    std::thread looks{[&] {
+        std::this_thread::sleep_for(50ms);
+        broker.tick();
+    }};
+    EXPECT_TRUE(broker.take({0, 3}, 2s));
+    looks.join();
+    broker.give();
+    (*early)->set_running(false);
+    EXPECT_EQ(broker.free_jobs(), 2);
+}
+
+// A tool without the jobserver waiting for its jobs gets the unused ones of a slice before it with the next look.
+TEST(job_broker, a_tool_without_the_jobserver_gets_the_unused_jobs_of_slices_before_it)
+{
+    test::temp_dir dir;
+    job_broker broker{4, dir.path(), false};
+    auto early = broker.attach({0, 1});
+    auto late = broker.attach({0, 9});
+    ASSERT_TRUE(early && late);
+    (*early)->set_running(true);
+    EXPECT_EQ(broker.free_jobs(), 0);
+    std::int64_t held = -1;
+    std::thread tool{[&] { held = (*late)->hold(3); }};
+    std::this_thread::sleep_for(50ms);
+    broker.tick();
+    tool.join();
+    EXPECT_EQ(held, 1);  // half the jobs with its own
+    (*late)->put_back(held);
+    (*early)->set_running(false);
+    EXPECT_EQ(broker.free_jobs(), 4);
 }
 
 TEST(job_broker, gives_the_tokens_of_slices_after_to_the_one_before)
@@ -436,12 +570,14 @@ TEST(job_broker, takes_the_job_of_a_task_between_its_commands)
         auto made = broker.attach({10, 0});
         if (!made) return std::unexpected{made.error()};
         auto& first = **made;
-        first.set_running(true);
-        broker.tick();  // the other job goes to it; it wants more
+        first.set_running(true);  // the other job lies in its jobserver
+        EXPECT_TRUE(first.server().try_acquire(0ms));  // its make takes it
+        broker.tick();  // it took every token: it wants more
         EXPECT_EQ(broker.free_jobs(), 0);
         std::thread ends{[&] {
             std::this_thread::sleep_for(100ms);
             EXPECT_EQ(broker.free_jobs(), 1);  // the task's job, given back
+            first.server().release();
             first.set_running(false);
         }};
         std::vector<bool> waits;

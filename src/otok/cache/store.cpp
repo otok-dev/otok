@@ -22,7 +22,6 @@
 #include "otok/core/fs.hpp"
 #include "otok/core/paths.hpp"
 #include "otok/core/process.hpp"
-#include "otok/core/sandbox.hpp"
 #include "otok/core/sha256.hpp"
 #include "otok/fetch/archive.hpp"
 #include "otok/fetch/git.hpp"
@@ -38,7 +37,8 @@ constexpr std::string_view cachedir_tag =
     "# This file is a cache directory tag created by otok.\n"
     "# For information about cache directory tags see https://bford.info/cachedir/\n";
 
-// Names a layout-1 cache may contain at its top (cache.md 1).
+// Names a layout-1 cache may contain at its top (cache.md 1); `labels-cleared` the stamp of otok 0.8.4 and 0.8.5 (docs/PLAN.md
+// decisions 181, 185).
 bool is_layout_name(std::string const& name)
 {
     static std::set<std::string, std::less<>> const names{
@@ -73,41 +73,6 @@ result<void> check_layout(fs::path const& root)
     }
     if (ec) return fail("cannot read '" + path_to_utf8(root) + "': " + ec.message());
     return write_file_atomic(file, std::to_string(cache_layout) + "\n");
-}
-
-// Windows, once per cache: the programs of slices built in the AppContainer by an earlier otok keep the Low label
-// it left on them (docs/PLAN.md decision 181); cleared in every slice and dev slice, then `labels-cleared` is written.
-// Best effort: what cannot be changed keeps its label, as before.
-void clear_old_labels([[maybe_unused]] fs::path const& root, [[maybe_unused]] cache_notices const& notices)
-{
-#ifdef _WIN32
-    std::error_code ec;
-    fs::path const stamp = root / "labels-cleared";
-    if (fs::exists(stamp, ec)) return;
-    if (notices.fetching) notices.fetching("clearing the Low integrity label of the programs of the cache's slices, once (docs/PLAN.md decision 181)");
-    // builds/<library>/<version>/slices/<key>/prefix and dev/<project>/<slice>/prefix
-    auto const prefixes = [&](fs::path const& top, std::vector<std::string_view> const& inner, auto const& each) {
-        std::vector<fs::path> level{top};
-        for (std::string_view const step : inner) {
-            std::vector<fs::path> next;
-            for (fs::path const& dir : level) {
-                if (!step.empty()) {
-                    next.push_back(dir / step);
-                    continue;
-                }
-                for (auto const& e : fs::directory_iterator{long_path(dir), ec})
-                    if (e.is_directory(ec)) next.push_back(dir / e.path().filename());
-                ec.clear();
-            }
-            level = std::move(next);
-        }
-        for (fs::path const& dir : level) each(dir / "prefix");
-    };
-    auto const clear = [](fs::path const& prefix) { (void)clear_low_labels(prefix); };
-    prefixes(root / "builds", {"", "", "slices", ""}, clear);
-    prefixes(root / "dev", {"", ""}, clear);
-    (void)write_file_atomic(stamp, "");
-#endif
 }
 
 std::string random_suffix()
@@ -527,7 +492,6 @@ result<std::optional<cache_store>> cache_store::open_with(fs::path const& root, 
     if (!fs::exists(root / "CACHEDIR.TAG", ec)) {
         if (auto ok = write_file_atomic(root / "CACHEDIR.TAG", cachedir_tag); !ok) return std::unexpected{ok.error()};
     }
-    clear_old_labels(root, notices);
     setup->release();
 
     auto s = std::make_unique<state>();

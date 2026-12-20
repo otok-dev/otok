@@ -31,7 +31,7 @@ sharing safe.
 ├── tmp/<process>/                    # temporary files of one otok process (7)
 ├── cache.lock                        # shared by running otok processes, exclusive for `otok clean` (8)
 ├── gc-stamp                          # its time: the last garbage collection (9)
-├── labels-cleared                    # Windows: the Low labels of earlier slices' programs were cleared (7.1)
+├── labels-cleared                    # left by otok 0.8.4 and 0.8.5, no longer read (7.1)
 ├── layout.lock                       # serializes setting up the marker files (2)
 └── <entry>.lock                      # next to each entry while it is created (6)
 ```
@@ -217,10 +217,11 @@ container reads only the cache, `docs/PLAN.md` decision 103). On Windows, with `
 sees these through short drive letters of a device map of otok's own: one for `tmp/<process>/build/`, so that the work
 directory is `<letter>:\<n>\<library>-<slice>\` whatever the sessions building at once, and one for the cache root, through which it is given the prefixes of its
 dependencies, toolchains and resources; `build.log` begins with a line per letter naming its directory. A process of
-the AppContainer leaves the label Low on what it makes, and a program with it runs at Low integrity wherever it is started:
-when the build succeeds, the executables of `prefix/` (`*.exe` and `*.com` that are PE images other than DLLs) lose a label below Medium before it moves
-into the entry; the slices of an earlier otok lose it once, when the cache is opened, which then writes `labels-cleared`
-(`docs/PLAN.md` decision 181). The label is the file's security, not its contents. The entry is
+the AppContainer leaves the label Low on what it makes, and a program with it runs at Low integrity wherever it is started,
+unable to write the user's directories. The label stays in the entry, harming nothing in the container; before a build
+outside it (the sandbox off) runs the programs of the entries it uses (its tool dependencies, `build_tools`, its
+dependencies), their executables (`*.exe` and `*.com` that are PE images other than DLLs) lose a label below Medium,
+each entry once per command (per build of `otok publish`); where that is refused, otok warns and builds (`docs/PLAN.md` decisions 181, 185). The label is the file's security, not its contents. The entry is
 created under its lock (6) while the build runs; when the build succeeds it receives:
 
 | File | Contents |
@@ -231,12 +232,15 @@ created under its lock (6) while the build runs; when the build succeeds it rece
 | `licenses/` | The recipe's `license-files` (`recipe-toml.md` 3) at their paths, copied from the slice's source or the recipe directory as `otok-toml.md` 4.2 lays them out, so that packaging needs no source (12); entries of an earlier otok may lack it, and packaging then takes the source |
 | `build.log` | The slice's log |
 
-The work directory is removed afterwards. When the build fails, what it left is kept in
+The work directory is removed afterwards. When the build fails, the work directory is kept in
 `failed/<library>-<slice>-<YYYYmmdd-HHMMSS>/` (with `-debug`, `-tool` or `-tools` as the work directory has them, and
 `-2`, `-3`, … after a failure within the same second; `<library>-sources-<time>/` when the patches of a delivered
-source fail), and the error names it: the log (`build.log`, `patch.log`), `sandbox.log` when there is one, and `key.txt`,
-the key it was built for;
-with `keep-build-dirs` (`config.md`) or `--keep-build-dirs`, the whole work directory, `key.txt` added. `otok log`
+source fail), `key.txt`, the key it was built for, added, and the error names it. One work directory per slice: the
+earlier failures of the same name (`<library>-<slice>-<time>`, whatever the version) keep only their logs (`*.log`, among
+them `build.log`, `patch.log` and `sandbox.log`) and `key.txt`, so that a failure that does not come again (a build that
+passed when run again) keeps what it left until the slice fails again; with `keep-build-dirs` (`config.md`) or
+`--keep-build-dirs` every failure keeps its work directory. A dev slice's work directory stays where it is
+(`otok-dev-toml.md` 4), its log alone kept here (`docs/PLAN.md` decision 185). `otok log`
 shows these logs and those of the slices.
 
 ## 8. Cleaning

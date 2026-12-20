@@ -121,8 +121,8 @@ options, linkage and products.
   or later on: `otok log <library> --list --format json` → `logs[]`, newest first, with `file`, `failed`, `slice`; read
   the newest `file` with `failed: true`.
   `otok log <library>` prints the newest log itself.
-- `otok install -v` shows the commands each build runs; `--keep-build-dirs` keeps the whole work directory of a failed
-  build in the cache.
+- `otok install -v` shows the commands each build runs. The work directory of a failed build stays in the cache
+  (`failed/`, the last failure of each slice; every failure with `--keep-build-dirs`; otok 0.8.6 or later).
 - Option conflicts ("two libraries ask for different values"): `otok why <library> --format json` →
   `packages[].options.<name>.requests[]` says who asked for what.
 - Do not work around a failing recipe by editing files in otok's cache or in `Otok/`: they are overwritten. Report it

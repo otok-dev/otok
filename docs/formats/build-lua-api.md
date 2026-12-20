@@ -70,7 +70,8 @@ end
   the paths otok's functions give back, though other builds of the same otok process have letters.
 - **Failure.** `error(...)`, a Lua runtime error, or a failing `otok.run` aborts the slice. otok
   reports the message with the `build.lua` line, the failed command and the end of the slice's log,
-  and keeps the whole log, or the work directory when `keep-build-dirs` is set (`config.md`, `cache.md` 7.1).
+  and keeps the work directory, that of the slice's last failure (of every failure with `keep-build-dirs`, `config.md`;
+  `cache.md` 7.1).
 - **No network.** Downloads happen before any build (common 1.6); processes started by the
   build have no network access where the host can enforce it (7.1). Where it cannot, the helpers still
   forbid the downloads of the build systems: `otok.cmake` those of CMake's `FetchContent`, `otok.meson` meson's wraps (6.2).

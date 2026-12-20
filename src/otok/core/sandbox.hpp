@@ -71,7 +71,10 @@ result<void> grant_sandbox_access(host_sandbox const& host, sandbox_spec const& 
 // it changed. A process of an AppContainer leaves the label Low on every file it makes, and a program whose file has it
 // runs at Low integrity wherever it is started, outside the container too: it and its children cannot write the user's
 // directories (ninja's `.ninja_lock`, cl's objects, cl failing with 0xC0000142; docs/PLAN.md decision 181). Libraries keep
-// theirs: what loads them keeps its level. Elsewhere nothing.
+// theirs: what loads them keeps its level. Asked for lazily, before programs of the cache run outside the container
+// (docs/PLAN.md decision 185). Where the DACL denies this user WRITE_OWNER, which a label needs, the owner grants it
+// itself for the moment and puts the DACL back. Every program is tried; an error names the first refused and how many
+// more were. Elsewhere nothing.
 result<std::size_t> clear_low_labels(std::filesystem::path const& root);
 
 // Windows: of `paths`, those the AppContainer of `host` cannot read and run (a directory listed and passed through, a

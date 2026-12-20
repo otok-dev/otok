@@ -181,6 +181,74 @@ std::wstring current_user_sid()
     return out;
 }
 
+// Puts `dacl` on the open `file` as given, its entries and the control bits of inheritance `control` names, through the
+// kernel's call: the inherited entries are kept, never computed again from the parent.
+bool put_dacl(HANDLE file, PACL dacl, SECURITY_DESCRIPTOR_CONTROL control)
+{
+    SECURITY_DESCRIPTOR sd;
+    if (!::InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) || !::SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE)) return false;
+    SECURITY_DESCRIPTOR_CONTROL const kept = control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED);
+    // the auto-inherited bit stays only when asked for
+    SECURITY_DESCRIPTOR_CONTROL const bits = kept | ((kept & SE_DACL_AUTO_INHERITED) ? SE_DACL_AUTO_INHERIT_REQ : 0);
+    if (!::SetSecurityDescriptorControl(&sd, SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED | SE_DACL_AUTO_INHERIT_REQ, bits)) return false;
+    return ::SetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, &sd) != FALSE;
+}
+
+// Sets the mandatory label `label` of a file whose DACL does not give this user WRITE_OWNER, which a label needs: Modify
+// alone (a non-system drive's default ACL, Administrators only deny-only under UAC; docs/PLAN.md decision 185). Its owner
+// may always change the DACL: the user grants itself WRITE_OWNER for the moment, sets the label and puts the DACL back as
+// it was. An error code; ERROR_SUCCESS.
+DWORD set_label_as_owner(std::wstring const& name, PACL label)
+{
+    HANDLE const file = ::CreateFileW(name.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return ::GetLastError();
+    struct handle_guard
+    {
+        HANDLE h;
+        ~handle_guard() { ::CloseHandle(h); }
+    } const file_guard{file};
+    DWORD size = 0;
+    ::GetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, nullptr, 0, &size);
+    if (size == 0) return ::GetLastError();
+    std::vector<unsigned char> before(size);
+    if (!::GetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, before.data(), size, &size)) return ::GetLastError();
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL dacl = nullptr;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!::GetSecurityDescriptorDacl(before.data(), &present, &dacl, &defaulted) || !::GetSecurityDescriptorControl(before.data(), &control, &revision)) {
+        return ::GetLastError();
+    }
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token)) return ::GetLastError();
+    alignas(TOKEN_USER) char user[256];
+    DWORD user_size = sizeof user;
+    BOOL const got = ::GetTokenInformation(token, TokenUser, user, user_size, &user_size);
+    DWORD const token_error = got ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(token);
+    if (!got) return token_error;
+    EXPLICIT_ACCESSW entry{};
+    entry.grfAccessPermissions = WRITE_OWNER;
+    entry.grfAccessMode = GRANT_ACCESS;
+    entry.grfInheritance = NO_INHERITANCE;
+    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    entry.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    entry.Trustee.ptstrName = static_cast<LPWSTR>(reinterpret_cast<TOKEN_USER*>(user)->User.Sid);
+    PACL widened = nullptr;
+    if (DWORD const r = ::SetEntriesInAclW(1, &entry, present ? dacl : nullptr, &widened); r != ERROR_SUCCESS) return r;
+    bool const put = put_dacl(file, widened, control);
+    DWORD const put_error = put ? ERROR_SUCCESS : ::GetLastError();
+    ::LocalFree(widened);
+    if (!put) return put_error;
+    DWORD const labelled = ::SetNamedSecurityInfoW(const_cast<wchar_t*>(name.c_str()), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr,
+        nullptr, label);
+    // as it was, whatever the label did; one that stays only grants the owner what it may grant itself
+    (void)put_dacl(file, present ? dacl : nullptr, control);
+    return labelled;
+}
+
 void copy_text(wchar_t* to, std::size_t size, std::wstring const& text)
 {
     ::wcsncpy_s(to, size, text.c_str(), _TRUNCATE);
@@ -590,6 +658,12 @@ result<std::size_t> clear_low_labels([[maybe_unused]] fs::path const& root)
     std::size_t cleared = 0;
 #ifdef _WIN32
     std::error_code ec;
+    // every program tried, the first refusal told with how many there were
+    std::size_t refused = 0;
+    std::string first;
+    auto const refuse = [&](std::string message) {
+        if (refused++ == 0) first = std::move(message);
+    };
     fs::path const top = long_path(root);
     if (!fs::exists(top, ec)) return cleared;
     for (auto it = fs::recursive_directory_iterator{top, ec}; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
@@ -605,7 +679,8 @@ result<std::size_t> clear_low_labels([[maybe_unused]] fs::path const& root)
         PSECURITY_DESCRIPTOR descriptor = nullptr;
         if (DWORD const error = ::GetNamedSecurityInfoW(name.c_str(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, &sacl, &descriptor);
             error != ERROR_SUCCESS) {
-            return fail("cannot read the integrity label of '" + path_to_utf8(plain_path(it->path())) + "': " + std::system_category().message(static_cast<int>(error)));
+            refuse("cannot read the integrity label of '" + path_to_utf8(plain_path(it->path())) + "': " + std::system_category().message(static_cast<int>(error)));
+            continue;
         }
         bool low = false;
         for (DWORD i = 0; sacl && i < sacl->AceCount; ++i) {
@@ -621,15 +696,18 @@ result<std::size_t> clear_low_labels([[maybe_unused]] fs::path const& root)
         alignas(ACL) unsigned char buffer[sizeof(ACL)];
         auto const empty = reinterpret_cast<PACL>(buffer);
         ::InitializeAcl(empty, sizeof buffer, ACL_REVISION);
-        if (DWORD const error = ::SetNamedSecurityInfoW(const_cast<wchar_t*>(name.c_str()), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr,
-                nullptr, empty);
-            error != ERROR_SUCCESS) {
-            return fail("cannot clear the integrity label of '" + path_to_utf8(plain_path(it->path())) + "': "
+        DWORD error = ::SetNamedSecurityInfoW(const_cast<wchar_t*>(name.c_str()), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, empty);
+        if (error == ERROR_ACCESS_DENIED) error = set_label_as_owner(name, empty);
+        if (error != ERROR_SUCCESS) {
+            refuse("cannot clear the integrity label of '" + path_to_utf8(plain_path(it->path())) + "': "
                 + std::system_category().message(static_cast<int>(error)));
+            continue;
         }
         ++cleared;
     }
     if (ec) return fail("cannot read '" + path_to_utf8(root) + "': " + ec.message());
+    if (refused == 1) return fail(first);
+    if (refused > 1) return fail(first + " (and " + std::to_string(refused - 1) + " more programs)");
 #endif
     return cleared;
 }

@@ -32,12 +32,6 @@
 #include "otok/fetch/http.hpp"
 #include "test_util.hpp"
 
-#ifdef _WIN32
-#include <windows.h>
-#include <aclapi.h>
-#include <sddl.h>
-#undef small  // rpcndr.h's, through aclapi.h
-#endif
 
 using namespace otok;
 
@@ -1992,86 +1986,3 @@ TEST(cache, pushes_git_commits)
     ASSERT_TRUE(pushed[0]) << pushed[0].error().message;
     EXPECT_EQ(*pushed[0], "");
 }
-
-#ifdef _WIN32
-
-namespace {
-
-// The Low label a process of an AppContainer leaves on what it makes (decision 181).
-bool set_low_label(std::filesystem::path const& file)
-{
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NW;;;LW)", SDDL_REVISION_1, &descriptor, nullptr)) return false;
-    PACL sacl = nullptr;
-    BOOL present = FALSE, defaulted = FALSE;
-    bool const ok = ::GetSecurityDescriptorSacl(descriptor, &present, &sacl, &defaulted)
-                    && ::SetNamedSecurityInfoW(const_cast<wchar_t*>(file.c_str()), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr,
-                           nullptr, sacl) == ERROR_SUCCESS;
-    ::LocalFree(descriptor);
-    return ok;
-}
-
-bool has_low_label(std::filesystem::path const& file)
-{
-    PACL sacl = nullptr;
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (::GetNamedSecurityInfoW(file.c_str(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, &sacl, &descriptor) != ERROR_SUCCESS) {
-        return false;
-    }
-    bool low = false;
-    for (DWORD i = 0; sacl && i < sacl->AceCount; ++i) {
-        ACE_HEADER* ace = nullptr;
-        if (!::GetAce(sacl, i, reinterpret_cast<LPVOID*>(&ace)) || ace->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
-        auto const sid = static_cast<PSID>(&reinterpret_cast<SYSTEM_MANDATORY_LABEL_ACE*>(ace)->SidStart);
-        low = *::GetSidSubAuthority(sid, *::GetSidSubAuthorityCount(sid) - 1u) < SECURITY_MANDATORY_MEDIUM_RID;
-    }
-    ::LocalFree(descriptor);
-    return low;
-}
-
-}
-
-// decision 181: the programs of slices and dev slices that an earlier otok built in the AppContainer lose its Low label
-// when the cache is opened, once (`labels-cleared`); libraries and other files keep theirs
-TEST(cache, clears_the_low_labels_of_programs_once)
-{
-    test::temp_dir dir;
-    std::filesystem::path const root = dir.path() / "cache";
-    std::filesystem::path const child = path_from_utf8(OTOK_TEST_CHILD);
-    std::filesystem::path const prefix = root / "builds" / "tool" / "1.0-r1" / "slices" / "0123" / "prefix";
-    std::filesystem::path const dev_prefix = root / "dev" / "project" / "tool-native" / "prefix";
-    std::filesystem::path const program = prefix / "bin" / "tool.exe";
-    std::filesystem::path const dev_program = dev_prefix / "bin" / "tool.exe";
-    std::filesystem::path const text = prefix / "share" / "notes.txt";
-    for (auto const& p : {program, dev_program, text}) std::filesystem::create_directories(p.parent_path());
-    std::filesystem::copy_file(child, program);
-    std::filesystem::copy_file(child, dev_program);
-    dir.write("cache/builds/tool/1.0-r1/slices/0123/prefix/share/notes.txt", "notes\n");
-    dir.write("cache/layout", "1\n");
-    // a library: a DLL of the build directory, otok's own
-    std::filesystem::path const library = prefix / "bin" / "tool.dll";
-    std::filesystem::path const built_dll = child.parent_path() / "otok-sandbox.dll";
-    bool const with_library = std::filesystem::exists(built_dll);
-    if (with_library) std::filesystem::copy_file(built_dll, library);
-    for (auto const& p : {program, dev_program, text}) ASSERT_TRUE(set_low_label(p)) << path_to_utf8(p);
-    if (with_library) ASSERT_TRUE(set_low_label(library));
-    ASSERT_TRUE(has_low_label(program));
-    {
-        auto cache = cache_store::open(root);
-        ASSERT_TRUE(cache.has_value()) << cache.error().message;
-    }
-    EXPECT_FALSE(has_low_label(program));
-    EXPECT_FALSE(has_low_label(dev_program));
-    EXPECT_TRUE(has_low_label(text));
-    if (with_library) EXPECT_TRUE(has_low_label(library));
-    EXPECT_TRUE(std::filesystem::exists(root / "labels-cleared"));
-    // once: a program labelled afterwards keeps it
-    ASSERT_TRUE(set_low_label(program));
-    {
-        auto cache = cache_store::open(root);
-        ASSERT_TRUE(cache.has_value()) << cache.error().message;
-    }
-    EXPECT_TRUE(has_low_label(program));
-}
-
-#endif
