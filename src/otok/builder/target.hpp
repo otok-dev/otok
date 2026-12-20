@@ -94,6 +94,9 @@ struct toolchain_profile
     // `linux/gcc` and `linux/clang` installed by the system's packages. A name ending in `*` stands for every name it starts
     // (`gcc-*`: `gcc-ar-14`).
     std::vector<std::string> system_programs;
+    // Directories of the environment the target took that it left out of the slice's PATH (Windows: the CMake, Ninja and
+    // vcpkg of Visual Studio, docs/PLAN.md decision 183): a failed build that looked for a program of one of them is told so.
+    std::vector<std::string> hidden_directories;
     // The compiler's flag for a standard of a language (otok-toml.md 5.1): C 11 → "-std=c11", C++ 23 → "-std=c++23"; absent: that
     // form. Empty: no flag, the compiler's default (MSVC has no C89 or C99 mode).
     std::function<std::string(language, int standard)> standard_flag;

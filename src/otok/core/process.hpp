@@ -74,7 +74,8 @@ inline constexpr long open_file_limit = 8192;
 // Windows, which has no such limit of handles.
 void raise_open_file_limit();
 
-// "exit code 2", "terminated by signal 9" — for messages.
+// "exit code 2", "terminated by signal 9", "termination status 0xC0000008 (STATUS_INVALID_HANDLE)" (Windows: a status of
+// facility 0, the system's end of the process, not a value the program returned) — for messages.
 std::string describe_exit(process_exit const& e);
 
 // The id of this process.

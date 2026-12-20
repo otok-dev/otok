@@ -1566,6 +1566,28 @@ TEST_F(builder_test, patches_and_resources)
 #endif
         if (!find_git(current_environment())) GTEST_SKIP() << "git is not in PATH";
     }
+    // a machine whose git writes CRLF (Git for Windows' system gitconfig sets core.autocrlf): the patched file keeps the
+    // lines of the source and the patch (decision 182)
+    upstream.write("crlf.gitconfig", "[core]\n\tautocrlf = true\n\teol = crlf\n");
+    struct global_gitconfig
+    {
+        std::optional<std::string> old;
+        explicit global_gitconfig(std::string const& file)
+        {
+            if (char const* v = std::getenv("GIT_CONFIG_GLOBAL")) old = v;
+            set(file);
+        }
+        ~global_gitconfig() { set(old.value_or("")); }
+        static void set(std::string const& value)
+        {
+#ifdef _WIN32
+            _putenv_s("GIT_CONFIG_GLOBAL", value.c_str());
+#else
+            if (value.empty()) ::unsetenv("GIT_CONFIG_GLOBAL");
+            else ::setenv("GIT_CONFIG_GLOBAL", value.c_str(), 1);
+#endif
+        }
+    } const crlf{path_to_utf8(upstream.path() / "crlf.gitconfig")};
     upstream.write("data.txt", "data\n");
     std::string const data_sha = sha256_file(upstream.path() / "data.txt").value_or("?");
     project.write("recipes/b/patches/fix.patch", "--- a/b.c\n+++ b/b.c\n@@ -1 +1 @@\n-int b;\n+int b = 2;\n");
@@ -2502,6 +2524,35 @@ TEST(builder, reads_the_32_bit_programs_of_the_sandbox_log)
     EXPECT_TRUE(detail::programs_32_bit(dir.path() / "missing.log").empty());
 }
 
+// the exceptions of sandbox.log (decision 180): a program's name with spaces, one raised and then not handled told once, as
+// unhandled; a handled one kept; other lines and a broken code left aside
+TEST(builder, reads_the_exceptions_of_the_sandbox_log)
+{
+    test::temp_dir dir;
+    dir.write("sandbox.log",
+        "584 cmd.exe denied-open access=0x100001 \\??\\C:\\ 0xc0000022\r\n"
+        "700 my tool.exe exception ntdll.dll+0x1a2b,KERNELBASE.dll+0x30 0xc0000008\r\n"
+        "812 python.exe exception ntdll.dll+0x9f2a4,KERNELBASE.dll+0x3c1e2,python315.dll+0x1234 0xc0000008\r\n"
+        "812 python.exe unhandled-exception ntdll.dll+0x9f2a4,KERNELBASE.dll+0x3c1e2,python315.dll+0x1234 0xc0000008\r\n"
+        "813 cl.exe unhandled-exception 0x7ff612340000 0xzz\n");
+    auto const thrown = detail::sandbox_exceptions(dir.path() / "sandbox.log");
+    ASSERT_EQ(thrown.size(), 2u);
+    EXPECT_EQ(thrown[0].process, "700");
+    EXPECT_EQ(thrown[0].program, "my tool.exe");
+    EXPECT_FALSE(thrown[0].unhandled);
+    EXPECT_EQ(thrown[0].places, (std::vector<std::string>{"ntdll.dll+0x1a2b", "KERNELBASE.dll+0x30"}));
+    EXPECT_EQ(thrown[1].program, "python.exe");
+    EXPECT_TRUE(thrown[1].unhandled);
+    EXPECT_EQ(thrown[1].code, 0xC0000008u);
+    EXPECT_EQ(detail::text_of_sandbox_exceptions(thrown),
+        "my tool.exe (process 700) raised the exception 0xC0000008 (STATUS_INVALID_HANDLE) at ntdll.dll+0x1a2b, called from "
+        "KERNELBASE.dll+0x30\n"
+        "  python.exe (process 812) was ended by the exception 0xC0000008 (STATUS_INVALID_HANDLE) at ntdll.dll+0x9f2a4, called "
+        "from KERNELBASE.dll+0x3c1e2, python315.dll+0x1234");
+    EXPECT_TRUE(detail::text_of_sandbox_exceptions({}).empty());
+    EXPECT_TRUE(detail::sandbox_exceptions(dir.path() / "missing.log").empty());
+}
+
 #ifndef _WIN32
 
 // the script run: an older make gets the fifo as descriptors 3 and 4 and MAKEFLAGS as it takes them
@@ -2640,6 +2691,25 @@ TEST(builder, finds_hidden_programs_in_a_log)
     EXPECT_EQ(detail::hidden_programs_in_log(log, system_dirs), (std::vector<std::string>{"bison", "flex", "python3", "m4", "perl"}));
 }
 
+
+// the messages of cmd, meson and CMake for a program not found, the program named without its extension on Windows
+// (Visual Studio's CMake and Ninja left out of the slice's PATH, docs/PLAN.md decision 183)
+TEST(builder, finds_hidden_programs_in_the_messages_of_windows_tools)
+{
+    test::temp_dir dir;
+    write_program(dir.path() / "cmake" / "cmake.exe");
+    write_program(dir.path() / "ninja" / "Ninja.exe");  // as CMake names it: file systems that tell cases apart
+    std::vector<std::string> const hidden{path_to_utf8(dir.path() / "cmake"), path_to_utf8(dir.path() / "ninja")};
+    std::string const log = "'cmake' is not recognized as an internal or external command,\r\n"
+                            "operable program or batch file.\r\n"
+                            "Program 'cmake' not found or not executable\n"
+                            "CMake Error: CMake was unable to find a build program corresponding to \"Ninja\".  CMAKE_MAKE_PROGRAM is not set.\n"
+                            "'doxygen' is not recognized as an internal or external command,\n";  // not there
+    auto const found = detail::hidden_programs_in_log(log, hidden);
+    ASSERT_EQ(found.size(), 2u);
+    EXPECT_EQ(found[0], "cmake");
+    EXPECT_EQ(found[1], "Ninja");
+}
 // a program of the system directories that is no base program is found by no build, whatever the machine has; a failed
 // build looking for one is told why (docs/PLAN.md decision 176)
 TEST_F(builder_test, hides_the_programs_of_the_system_directories)

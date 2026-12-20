@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "otok/builder/builder.hpp"
 #include "otok/core/fs.hpp"
 #include "otok/core/jobserver.hpp"
 #include "otok/core/process.hpp"
@@ -244,6 +245,47 @@ TEST(sandbox, confines_processes)
     std::string const makeflags = jobs->makeflags();
     std::string const auth = makeflags.substr(makeflags.find("--jobserver-auth=") + 17);
     EXPECT_EQ(run({path_to_utf8(child), "semaphore", auth}), "opened\n");
+    // an exception that ends a process, noted with where it was raised and the frames that led there (hook 21, decision 180):
+    // a wait on a handle that is not one with strict handle checks, raised in ntdll, called from the child
+    {
+        process_spec s{{path_to_utf8(child), "bad-handle", "wait"}, env, root / "work", root / "work" / "log.txt", true};
+        s.sandbox = launch;
+        auto const exit = run_process(s);
+        ASSERT_TRUE(exit) << exit.error().message;
+        EXPECT_EQ(describe_exit(*exit), "termination status 0xC0000008 (STATUS_INVALID_HANDLE)") << exit->output;
+        std::string const log = read_file(root / "work" / "sandbox.log").value_or("");
+        std::size_t const at = log.find(" otok-test-child.exe unhandled-exception ntdll.dll+0x");
+        ASSERT_NE(at, std::string::npos) << log;
+        std::string const line = log.substr(at, log.find('\n', at) - at);
+        EXPECT_NE(line.find(",otok-test-child.exe+0x"), std::string::npos) << line;
+        EXPECT_TRUE(line.ends_with(" 0xc0000008\r")) << line;
+        // raised before it was left unhandled: one exception to the builder
+        EXPECT_NE(log.find(" otok-test-child.exe exception ntdll.dll+0x"), std::string::npos) << log;
+        auto const thrown = detail::sandbox_exceptions(root / "work" / "sandbox.log");
+        ASSERT_EQ(thrown.size(), 1u) << log;
+        EXPECT_TRUE(thrown[0].unhandled);
+        EXPECT_EQ(thrown[0].code, 0xC0000008u);
+    }
+    // a program the container made carries its Low label: started outside, it runs at Low integrity and may not make a file
+    // in a directory of the user; cleared, it may, and nothing is left to clear (decision 181)
+    {
+        std::filesystem::path const copy = root / "work" / "copy.exe";
+        EXPECT_EQ(run({path_to_utf8(child), "copy-self", path_to_utf8(copy)}), "copied\n");
+        auto const outside = [&] {
+            process_spec s{{path_to_utf8(copy), "write", path_to_utf8(root / "outside.txt")}, env, root / "work", root / "work" / "log.txt", true};
+            auto const exit = run_process(s);
+            EXPECT_TRUE(exit) << exit.error().message;
+            return exit ? exit->output : std::string{"?"};
+        };
+        EXPECT_EQ(outside(), "5\n");
+        auto cleared = clear_low_labels(root / "work");
+        ASSERT_TRUE(cleared) << cleared.error().message;
+        EXPECT_EQ(*cleared, 1u);
+        EXPECT_EQ(outside(), "written\n");
+        cleared = clear_low_labels(root / "work");
+        ASSERT_TRUE(cleared) << cleared.error().message;
+        EXPECT_EQ(*cleared, 0u);
+    }
     // what the container was refused (the escape, the secret, the profile) is noted in the work directory
     EXPECT_TRUE(std::filesystem::exists(root / "work" / "sandbox.log"));
     // a 32-bit program, which the DLL cannot be loaded into, runs without it and is noted there too, started by a program of

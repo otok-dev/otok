@@ -31,6 +31,7 @@ sharing safe.
 ├── tmp/<process>/                    # temporary files of one otok process (7)
 ├── cache.lock                        # shared by running otok processes, exclusive for `otok clean` (8)
 ├── gc-stamp                          # its time: the last garbage collection (9)
+├── labels-cleared                    # Windows: the Low labels of earlier slices' programs were cleared (7.1)
 ├── layout.lock                       # serializes setting up the marker files (2)
 └── <entry>.lock                      # next to each entry while it is created (6)
 ```
@@ -211,11 +212,15 @@ hexadecimal digits of the slice key's hash added when another slice of the build
 which holds `source/` (a fresh copy of the source with resources placed at their
 `dest` and patches applied), `build/`, `prefix/`, `home/` and `tmp/` (`HOME` and `TMPDIR` of the
 build's processes), `toolchain.cmake` and `build.log`; with the sandbox of Windows also `sandbox.log` (what the
-AppContainer was refused) and, for a recipe of a path outside the cache, `recipe/`, its copy (`slice.recipe`; the
+AppContainer was refused, the 32-bit programs started and the exceptions of its processes that `otok-sandbox.dll` noted) and, for a recipe of a path outside the cache, `recipe/`, its copy (`slice.recipe`; the
 container reads only the cache, `docs/PLAN.md` decision 103). On Windows, with `virtual-paths` (`config.md`), the build
 sees these through short drive letters of a device map of otok's own: one for `tmp/<process>/build/`, so that the work
 directory is `<letter>:\<n>\<library>-<slice>\` whatever the sessions building at once, and one for the cache root, through which it is given the prefixes of its
-dependencies, toolchains and resources; `build.log` begins with a line per letter naming its directory. The entry is
+dependencies, toolchains and resources; `build.log` begins with a line per letter naming its directory. A process of
+the AppContainer leaves the label Low on what it makes, and a program with it runs at Low integrity wherever it is started:
+when the build succeeds, the executables of `prefix/` (PE images other than DLLs) lose a label below Medium before it moves
+into the entry; the slices of an earlier otok lose it once, when the cache is opened, which then writes `labels-cleared`
+(`docs/PLAN.md` decision 181). The label is the file's security, not its contents. The entry is
 created under its lock (6) while the build runs; when the build succeeds it receives:
 
 | File | Contents |
@@ -229,7 +234,8 @@ created under its lock (6) while the build runs; when the build succeeds it rece
 The work directory is removed afterwards. When the build fails, what it left is kept in
 `failed/<library>-<slice>-<YYYYmmdd-HHMMSS>/` (with `-debug`, `-tool` or `-tools` as the work directory has them, and
 `-2`, `-3`, … after a failure within the same second; `<library>-sources-<time>/` when the patches of a delivered
-source fail), and the error names it: the log (`build.log`, `patch.log`) and `key.txt`, the key it was built for;
+source fail), and the error names it: the log (`build.log`, `patch.log`), `sandbox.log` when there is one, and `key.txt`,
+the key it was built for;
 with `keep-build-dirs` (`config.md`) or `--keep-build-dirs`, the whole work directory, `key.txt` added. `otok log`
 shows these logs and those of the slices.
 
@@ -502,6 +508,10 @@ contents, so the URL is not in the key and a fork or mirror holding the commit f
   so the trees of recipes from git come from them too. `otok publish` fetches the trees of the recipes it publishes itself,
   from their remotes and without the stores, before it builds (the publication says that the remote serves them); their git
   sources follow the rule of their archives above.
+- An index read through git (an `index` of a git URL, the repository `otok publish` reads for the limits of `index.toml`)
+  is no input: its commits are neither pushed to the stores nor taken from them. Its HEAD moves with every merge, so each
+  read would leave a pack nobody takes, and an organization's own index would go to its stores unasked (`docs/PLAN.md`
+  decision 184).
 
 ### 12.6 Parts
 

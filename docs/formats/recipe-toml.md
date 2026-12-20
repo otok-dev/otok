@@ -801,8 +801,11 @@ A newer otok may add names without changing the API.
   part of the slice key (`cache-key.md` 3), so a new version of a tool rebuilds what it built.
 - **Hidden.** Of the machine's system directories (`/usr/bin`, `/bin`…) a build sees the base programs (the shell,
   the POSIX utilities, the archivers) and the target's compilers alone, on macOS and Linux (`build-lua-api.md` 5):
-  any other program there, bison, python3 or pkg-config, is found by no build, whether the machine has it or not. A
-  program the build needs is declared here, with the recipe that builds it.
+  any other program there, bison, python3 or pkg-config, is found by no build, whether the machine has it or not. On
+  Windows the builds of `windows/msvc` and `windows/clang-cl` see Visual Studio's environment without what it adds
+  beside its toolchain: the CMake and Ninja of the IDE, its vcpkg (and `VCPKG_ROOT`), its test, coverage and Linux
+  connection tools (`docs/PLAN.md` decision 183). A program the build needs is declared here, with the recipe that
+  builds it.
 - **Undeclared.** A program that tool recipes build (perl, python, m4, bison, flex, nasm, make, cmake, ninja, meson,
   pkg-config, autoconf and their kin) found in a directory of the target that builds see (Xcode's), run by the build
   without being declared, is noted on macOS and Linux (`build-lua-api.md` 5): a warning of `otok install`, an error of

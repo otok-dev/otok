@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -153,7 +154,7 @@ std::string log_tail(fs::path const& log, std::size_t lines)
 }
 
 // A hint for a failed build from its log: what the user can do about a cause otok recognizes; empty: none.
-std::string failure_hint(fs::path const& log)
+std::string failure_hint(fs::path const& log, [[maybe_unused]] std::span<std::string const> hidden_directories)
 {
     std::string const text = read_file(log).value_or("");
     // Windows makes symbolic links only for administrators and with Developer Mode on: a build making them fails
@@ -174,6 +175,15 @@ std::string failure_hint(fs::path const& log)
                "they see the base programs and the compiler's alone, the same on every machine (recipe-toml.md 13); a recipe declares "
                "a program it runs in [toolchains], with the tool recipe that builds it ('default-recipe')";
     }
+#else
+    // a program of Visual Studio's environment left out of the slice's PATH (docs/PLAN.md decision 183)
+    if (auto const hidden = detail::hidden_programs_in_log(text, hidden_directories); !hidden.empty()) {
+        std::string names;
+        for (std::string const& name : hidden) names += (names.empty() ? "'" : ", '") + name + "'";
+        return "hint: the build looked for " + names + ", which Visual Studio has but builds do not see: they see its compiler and "
+               "the tools of the toolchain, and CMake and Ninja of their recipes alone (recipe-toml.md 13); a recipe declares a program "
+               "it runs in [toolchains], with the tool recipe that builds it ('default-recipe')";
+    }
 #endif
     return {};
 }
@@ -186,7 +196,18 @@ std::string text_of_32_bit(std::vector<std::string> const& programs)
     for (std::string const& p : programs) names += (names.empty() ? "" : ", ") + p;
     return "32-bit programs ran in this build (" + names + "): otok-sandbox.dll is 64-bit and does not reach them, so what "
            "they start does not see the drive letters of the build's paths, and in the sandbox they lack the help it gives "
-           "its programs; a build that can take the 64-bit tools of its toolchain should";
+           "its programs; a build that can take the 64-bit tools of its toolchain should take them";
+}
+
+// The 32-bit programs a failed build's hint names: those but the Visual Studio Installer's vswhere.exe, which b2's msvc.jam and
+// meson run in many builds, finds Visual Studio and starts nothing (docs/PLAN.md decisions 173, 180).
+std::vector<std::string> suspect_32_bit(std::vector<std::string> programs)
+{
+    std::erase_if(programs, [](std::string const& p) {
+        constexpr std::string_view vswhere = "vswhere.exe";
+        return std::ranges::equal(p, vswhere, [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
+    });
+    return programs;
 }
 
 std::string timestamp()
@@ -371,6 +392,9 @@ std::string keep_failure(cache_store const& cache, fs::path const& work, fs::pat
     fs::create_directories(long_path(kept), ec);
     fs::copy_file(long_path(log), long_path(kept / log.filename()), fs::copy_options::overwrite_existing, ec);
     bool const copied = !ec;
+    // otok-sandbox.dll's lines beside it: refusals, 32-bit programs, exceptions (docs/PLAN.md decision 180)
+    if (fs::path const sandbox_log = log.parent_path() / "sandbox.log"; copied && fs::exists(long_path(sandbox_log), ec))
+        fs::copy_file(long_path(sandbox_log), long_path(kept / "sandbox.log"), fs::copy_options::overwrite_existing, ec);
     if (remove_work) fs::remove_all(long_path(work), ec);
     if (!copied) return "";
     std::ofstream{long_path(kept / "key.txt"), std::ios::binary} << key;
@@ -507,6 +531,75 @@ std::vector<std::string> detail::programs_32_bit(fs::path const& sandbox_log)
         std::string_view name = line;
         if (std::size_t const slash = name.find_last_of("\\/"); slash != std::string_view::npos) name.remove_prefix(slash + 1);
         if (!name.empty() && std::ranges::find(out, name) == out.end()) out.emplace_back(name);
+    }
+    return out;
+}
+
+std::vector<detail::sandbox_exception> detail::sandbox_exceptions(fs::path const& sandbox_log)
+{
+    std::vector<sandbox_exception> out;
+    std::string const text = read_file(sandbox_log).value_or("");
+    std::size_t from = 0;
+    while (from < text.size()) {
+        std::size_t end = text.find('\n', from);
+        if (end == std::string::npos) end = text.size();
+        std::string_view line = std::string_view{text}.substr(from, end - from);
+        from = end + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        sandbox_exception e;
+        std::size_t at = line.find(" unhandled-exception ");
+        std::size_t marker = std::string_view{" unhandled-exception "}.size();
+        e.unhandled = at != std::string_view::npos;
+        if (!e.unhandled) {
+            at = line.find(" exception ");
+            marker = std::string_view{" exception "}.size();
+        }
+        if (at == std::string_view::npos) continue;
+        // "<pid> <program>" before, "<places> <code>" after: the program's name may hold spaces, the places do not
+        std::string_view const head = line.substr(0, at);
+        std::string_view const tail = line.substr(at + marker);
+        std::size_t const space = head.find(' ');
+        std::size_t const last = tail.rfind(' ');
+        if (space == std::string_view::npos || last == std::string_view::npos) continue;
+        e.process = std::string{head.substr(0, space)};
+        e.program = std::string{head.substr(space + 1)};
+        std::string_view const code = tail.substr(last + 1);
+        if (!code.starts_with("0x") || code.size() > 10) continue;
+        unsigned value = 0;
+        if (std::from_chars(code.data() + 2, code.data() + code.size(), value, 16).ptr != code.data() + code.size()) continue;
+        e.code = value;
+        for (std::string_view places = tail.substr(0, last); !places.empty();) {
+            std::size_t const comma = places.find(',');
+            e.places.emplace_back(places.substr(0, comma));
+            places = comma == std::string_view::npos ? std::string_view{} : places.substr(comma + 1);
+        }
+        // the same exception, raised and then not handled: once, as unhandled
+        if (e.unhandled)
+            std::erase_if(out, [&](sandbox_exception const& o) { return !o.unhandled && o.process == e.process && o.code == e.code && o.places == e.places; });
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+std::string detail::text_of_sandbox_exceptions(std::vector<sandbox_exception> const& exceptions)
+{
+    std::string out;
+    std::size_t shown = 0;
+    for (sandbox_exception const& e : exceptions) {
+        if (shown == 5) {
+            out += "\n  and " + std::to_string(exceptions.size() - shown) + " more in sandbox.log";
+            break;
+        }
+        process_exit status;
+        status.code = static_cast<int>(e.code);
+        std::string status_text = describe_exit(status);
+        if (std::string_view const prefix = "termination status "; status_text.starts_with(prefix)) status_text.erase(0, prefix.size());
+        else if (std::string_view const prefix2 = "exit code "; status_text.starts_with(prefix2)) status_text.erase(0, prefix2.size());
+        out += out.empty() ? "" : "\n  ";
+        out += e.program + " (process " + e.process + ") " + (e.unhandled ? "was ended by the exception " : "raised the exception ") + status_text;
+        if (!e.places.empty()) out += " at " + e.places.front();
+        for (std::size_t i = 1; i < e.places.size(); ++i) out += (i == 1 ? ", called from " : ", ") + e.places[i];
+        ++shown;
     }
     return out;
 }
@@ -716,8 +809,11 @@ std::vector<std::string> detail::hidden_programs_in_log(std::string_view log, st
         if (name.ends_with("\xE2\x80\x99")) name.remove_suffix(3);    // ’
         if (name.empty() || name.find_first_of("/ \t") != std::string_view::npos) return;
         if (std::ranges::find(out, name) != out.end()) return;
+        // Windows: a program named without its extension
+        bool const bare = name.find('.') == std::string_view::npos;
         for (std::string const& dir : system_dirs) {
-            if (is_executable_file(path_from_utf8(dir) / path_from_utf8(name))) {
+            if (is_executable_file(path_from_utf8(dir) / path_from_utf8(name))
+                || (bare && is_executable_file(path_from_utf8(dir) / path_from_utf8(std::string{name} + ".exe")))) {
                 out.emplace_back(name);
                 return;
             }
@@ -729,6 +825,25 @@ std::vector<std::string> detail::hidden_programs_in_log(std::string_view log, st
         std::string_view line = log.substr(start, stop - start);
         start = stop + 1;
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        // cmd: "'cmake' is not recognized as an internal or external command,"
+        if (std::size_t const at = line.find(" is not recognized as an internal or external command"); at != std::string_view::npos) {
+            take(line.substr(0, at));
+            continue;
+        }
+        // meson: "Program 'cmake' not found or not executable"
+        if (std::size_t const at = line.find("Program '"); at != std::string_view::npos) {
+            std::string_view rest = line.substr(at + 8);
+            if (std::size_t const end = rest.find("' not found"); end != std::string_view::npos) {
+                take(rest.substr(0, end));
+                continue;
+            }
+        }
+        // CMake: "CMake was unable to find a build program corresponding to \"Ninja\""
+        if (std::size_t const at = line.find("unable to find a build program corresponding to \""); at != std::string_view::npos) {
+            std::string_view const rest = line.substr(at + 49);
+            take(rest.substr(0, rest.find('"')));
+            continue;
+        }
         // Python: "No such file or directory: 'bison'"
         if (std::size_t const at = line.find("No such file or directory: "); at != std::string_view::npos) {
             take(line.substr(at + 27));
@@ -2855,8 +2970,11 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
             std::string const tail = log_tail(log, 30);
             // the tail was just shown as it came
             if (!tail.empty() && !shown_log) message += "\nthe end of the log:\n" + tail;
-            failed_hint = failure_hint(log);
-            if (std::string const wow = text_of_32_bit(detail::programs_32_bit(base / "sandbox.log")); !wow.empty()) {
+            failed_hint = failure_hint(log, profile->hidden_directories);
+            if (std::string const thrown = detail::text_of_sandbox_exceptions(detail::sandbox_exceptions(base / "sandbox.log")); !thrown.empty()) {
+                failed_hint += (failed_hint.empty() ? "" : "\n") + ("hint: " + thrown);
+            }
+            if (std::string const wow = text_of_32_bit(suspect_32_bit(detail::programs_32_bit(base / "sandbox.log"))); !wow.empty()) {
                 failed_hint += (failed_hint.empty() ? "" : "\n") + ("hint: " + wow);
             }
             if (!failed_hint.empty()) message += "\n" + failed_hint;
@@ -3634,6 +3752,11 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         // before the prefix moves: an entry whose result.toml would be damaged is never made (cache.md 6.2)
         auto const result_text = detail::write_result(*built, slice.prefix, slice.virtual_paths);
         if (!result_text) return failed(result_text.error().message);
+        // the programs the AppContainer made run at Low integrity wherever they are started, outside it too: Medium
+        // again before anything runs them (docs/PLAN.md decision 181)
+        if (settings_.isolation == build_isolation::sandbox && settings_.sandbox.kind == host_sandbox::mechanism::appcontainer) {
+            if (auto ok = clear_low_labels(virtual_drives::to_real(slice.prefix)); !ok) return failed(ok.error().message);
+        }
         if (dev) {
             // the entry is the work directory, last used now (cache.md 9)
             std::ofstream{base / "result.toml", std::ios::binary} << *result_text;

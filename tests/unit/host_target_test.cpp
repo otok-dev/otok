@@ -51,6 +51,24 @@ constexpr char const* machine_arch = "arm64";
 constexpr char const* machine_arch = "x86_64";
 #endif
 
+// otok's own PATH for these tests, where their builds find CMake and Ninja (docs/PLAN.md decisions 38, 183): OTOK_TEST_TOOLS_PATH
+// first, then the directories the target left out of its toolchain's PATH (Visual Studio's CMake and Ninja on Windows), then
+// the PATH of the tests. Chosen here, not found by chance: a ninja of otok's cache built in the sandbox ran at Low integrity
+// (decision 181), and Visual Studio's had hidden it.
+std::string test_tools_path(std::vector<std::string> const& hidden)
+{
+#ifdef _WIN32
+    char const separator = ';';
+#else
+    char const separator = ':';
+#endif
+    std::string path = process_environment()("OTOK_TEST_TOOLS_PATH").value_or("");
+    for (std::string const& dir : hidden) path += (path.empty() ? "" : std::string{separator}) + dir;
+    std::string const own = process_environment()("PATH").value_or("");
+    if (!own.empty()) path += (path.empty() ? "" : std::string{separator}) + own;
+    return path;
+}
+
 // The target of this machine's system, its platform and the environment the tests build in; none on macOS.
 #if defined(_WIN32)
 constexpr char const* host = "windows";
@@ -197,7 +215,7 @@ TEST(host_target, builds_with_its_toolchain)
     // the programs as otok chooses them: the target's PATH, then otok's (docs/PLAN.md decision 38)
     auto const tools = target->tools_path();
     ASSERT_TRUE(tools.has_value()) << tools.error().message;
-    toolchain_finder finder{process_environment()("PATH").value_or("")};
+    toolchain_finder finder{test_tools_path(profile->hidden_directories)};
     auto const find = [&](char const* name) {
         toolchain_requirement req;
         req.name = name;
@@ -411,7 +429,7 @@ public:
         auto p = target->profile(host_slice());
         if (!p) return "no toolchain of " + host_environment.text() + ": " + p.error().message;
         auto const tools_path = target->tools_path();
-        toolchain_finder finder{process_environment()("PATH").value_or("")};
+        toolchain_finder finder{test_tools_path(p->hidden_directories)};
         for (char const* tool : tools) {
             toolchain_requirement req;
             req.name = tool;
@@ -433,9 +451,10 @@ public:
             return 2;
         }
         std::filesystem::path const cache = base_ / "cache";
-        environment const environment = [cache](std::string_view name) -> std::optional<std::string> {
+        std::vector<std::string> const hidden = profile_.hidden_directories;
+        environment const environment = [cache, hidden](std::string_view name) -> std::optional<std::string> {
             if (name == "OTOK_CACHE_DIR") return path_to_utf8(cache);
-            if (name == "PATH") return process_environment()(name);  // the toolchains after the target's PATH (docs/PLAN.md decision 38)
+            if (name == "PATH") return test_tools_path(hidden);  // the toolchains after the target's PATH (docs/PLAN.md decision 38)
             return std::nullopt;
         };
         command_context ctx{project_, all_targets, nullptr, out, err, environment};

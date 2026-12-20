@@ -271,6 +271,7 @@ struct visual_studio_environment
     std::string crt, sdk;               // VCToolsVersion "14.51.36231", WindowsSDKVersion "10.0.26100.0"
     std::string vc_dir;                 // VCINSTALLDIR, where Visual Studio's LLVM is
     std::string description;
+    std::vector<std::string> hidden;    // the directories of its PATH left out (decision 183)
 };
 
 #ifdef _WIN32
@@ -403,6 +404,7 @@ result<visual_studio_environment> discover_visual_studio(std::string const& visu
                 + (arch == "arm64" ? "ARM64" : "x64") + " build tools, or leave " + arch + " out of 'architectures'");
         }
     }
+    vs.hidden = detail::hide_visual_studio_extras(vs.env);
     vs.crt = trimmed(variable(vs.env, "VCToolsVersion").value_or(""));
     vs.sdk = trimmed(variable(vs.env, "WindowsSDKVersion").value_or(""));
     vs.vc_dir = trimmed(variable(vs.env, "VCINSTALLDIR").value_or(""));
@@ -763,6 +765,7 @@ private:
         t.cflags.insert(t.cflags.end(), configuration.begin(), configuration.end());
         t.cxxflags = t.cflags;
         t.env = v.env;
+        p.hidden_directories = v.hidden;
         // every link.exe reads _LINK_, whoever runs it (CMake, meson, nmake, b2, cl's own links): no time stamp, and the .pdb
         // named without its directory in the PE file
         t.env["_LINK_"] = "/Brepro /PDBALTPATH:%_PDB%";
@@ -824,6 +827,7 @@ private:
         clang_cl_parts(p, l, names, v.crt, debug);
         slice_toolchain& t = p.toolchain;
         t.env = v.env;
+        p.hidden_directories = v.hidden;
         // LLVM's directory first: its lld-link, llvm-lib and llvm-rc, not Visual Studio's own tools of those names
         std::string const path = variable(t.env, "PATH").value_or("");
         std::erase_if(t.env, [](auto const& e) { return is_path_name(e.first); });  // Windows spells it "Path" as often as not
@@ -973,6 +977,53 @@ env_vars detail::parse_set_output(std::string_view text)
         start = end + 1;
     }
     return vars;
+}
+
+std::vector<std::string> detail::hide_visual_studio_extras(env_vars& env)
+{
+    // the ends of the directories, below the installation (Common7\IDE\…, VC\…); a directory under VC\vcpkg too
+    static constexpr std::string_view extras[] = {
+        "\\common7\\ide\\commonextensions\\microsoft\\cmake\\cmake\\bin",
+        "\\common7\\ide\\commonextensions\\microsoft\\cmake\\ninja",
+        "\\common7\\ide\\commonextensions\\microsoft\\testwindow",
+        "\\common7\\ide\\extensions\\microsoft\\codecoverage.console",
+        "\\vc\\linux\\bin\\connectionmanagerexe",
+    };
+    auto const hidden = [](std::string_view dir) {
+        std::string d;
+        for (char c : dir) d += c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        while (d.size() > 3 && d.back() == '\\') d.pop_back();
+        for (std::string_view const e : extras)
+            if (d.ends_with(e)) return true;
+        return d.ends_with("\\vc\\vcpkg") || d.find("\\vc\\vcpkg\\") != std::string::npos;
+    };
+    std::vector<std::string> removed;
+    for (auto it = env.begin(); it != env.end();) {
+        std::string const& name = it->first;
+        bool const vcpkg = name.size() == 10 && std::ranges::equal(name, std::string_view{"VCPKG_ROOT"}, [](char a, char b) {
+            return std::toupper(static_cast<unsigned char>(a)) == b;
+        });
+        it = vcpkg ? env.erase(it) : std::next(it);
+    }
+    for (auto& [name, value] : env) {
+        if (!is_path_name(name)) continue;
+        std::string kept;
+        std::size_t start = 0;
+        while (start <= value.size()) {
+            std::size_t end = value.find(';', start);
+            if (end == std::string::npos) end = value.size();
+            std::string const dir = value.substr(start, end - start);
+            start = end + 1;
+            if (dir.empty()) continue;
+            if (hidden(dir)) {
+                removed.push_back(dir);
+                continue;
+            }
+            kept += (kept.empty() ? "" : ";") + dir;
+        }
+        value = kept;
+    }
+    return removed;
 }
 
 std::string detail::vcvars_arch(std::string_view machine, std::string_view slice)

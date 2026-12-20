@@ -32,6 +32,13 @@
 #include "otok/fetch/http.hpp"
 #include "test_util.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#undef small  // rpcndr.h's, through aclapi.h
+#endif
+
 using namespace otok;
 
 namespace {
@@ -584,6 +591,20 @@ TEST(cache, git_trees)
     EXPECT_EQ(read_file(*with_submodules / "deps" / "sub" / "include" / "sub.h").value_or("?"), "int sub;\n");
     // the submodule's tree is an entry of its own, top-level directory kept
     EXPECT_TRUE(std::filesystem::exists(cache->root() / "sources" / ("git-" + r.sub_commit + "-submodules") / "include" / "sub.h"));
+
+    // the bytes of the objects whatever the machine's git says (Git for Windows' system gitconfig sets core.autocrlf): the
+    // repository's info/attributes, and the settings run_git gives (decision 182)
+    {
+        dir.write("crlf.gitconfig", "[core]\n\tautocrlf = true\n\teol = crlf\n");
+        git_tool crlf_git = *git;
+        crlf_git.env["GIT_CONFIG_GLOBAL"] = path_to_utf8(dir.path() / "crlf.gitconfig");
+        auto other = cache_store::open(dir.path() / "crlf-cache");
+        ASSERT_TRUE(other.has_value()) << other.error().message;
+        auto crlf_tree = other->git_tree(r.lib_url, r.lib_commit, {}, false, crlf_git);
+        ASSERT_TRUE(crlf_tree.has_value()) << crlf_tree.error().message;
+        EXPECT_EQ(read_file(*crlf_tree / "crlf.txt").value_or("?"), "a\nb\n");
+        EXPECT_EQ(read_file(*crlf_tree / "ignored.txt").value_or("?"), "kept\n");
+    }
 
     // everything is in the cache now: the upstream repositories are no longer needed
     std::filesystem::remove_all(dir.path() / "lib");
@@ -1767,6 +1788,48 @@ TEST(cache, pushes_input_archives)
     EXPECT_EQ(*pushed[0], "");
 }
 
+// an index read through git (decision 184): the stores of the build cache are neither given its commit nor asked for it
+TEST(cache, keeps_an_index_out_of_build_cache_stores)
+{
+    auto git = test::find_test_git();
+    if (!git) GTEST_SKIP() << "git is not installed";
+    test::temp_dir dir;
+    repositories const r = make_repositories(*git, dir);
+    std::filesystem::create_directories(dir.path() / "store");
+    std::string const store_url = file_url(dir.path() / "store");
+    auto store = shared_store::open(store_url);
+    ASSERT_TRUE(store) << store.error().message;
+    auto const descriptors = [&] {
+        std::error_code ec;
+        return std::filesystem::exists(dir.path() / "store" / "ac", ec)
+            ? std::distance(std::filesystem::directory_iterator{dir.path() / "store" / "ac"}, std::filesystem::directory_iterator{})
+            : 0;
+    };
+    {
+        auto cache = cache_store::open(dir.path() / "cache-index");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, true, true}});
+        ASSERT_TRUE(cache->git_tree(r.lib_url, r.lib_commit, {}, false, *git, {}, true, false).has_value());
+        EXPECT_TRUE(cache->finish_uploads().pushed.empty());
+        EXPECT_EQ(descriptors(), 0);
+    }
+    {
+        // the same commit as an input: pushed
+        auto cache = cache_store::open(dir.path() / "cache-input");
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        cache->set_source_stores({{*store, true, true}});
+        ASSERT_TRUE(cache->git_tree(r.lib_url, r.lib_commit, {}, false, *git).has_value());
+        EXPECT_EQ(cache->finish_uploads().pushed.size(), 1u);
+    }
+    // upstream gone: the store holds the commit, but an index is not taken from it
+    std::filesystem::rename(dir.path() / "lib", dir.path() / "lib.away");
+    auto cache = cache_store::open(dir.path() / "cache-away");
+    ASSERT_TRUE(cache.has_value()) << cache.error().message;
+    cache->set_source_stores({{*store, true, true}});
+    EXPECT_FALSE(cache->git_tree(r.lib_url, r.lib_commit, {}, false, *git, {}, true, false).has_value());
+    EXPECT_TRUE(cache->git_tree(r.lib_url, r.lib_commit, {}, false, *git).has_value());
+}
+
 // git commits in the stores of the build cache (cache.md 4, 12.5): the pack of the commit alone, pushed after a fetch, taken by
 // another machine without the repository, its objects checked by git; submodules each by its own commit
 TEST(cache, takes_git_commits_from_build_cache_stores)
@@ -1929,3 +1992,86 @@ TEST(cache, pushes_git_commits)
     ASSERT_TRUE(pushed[0]) << pushed[0].error().message;
     EXPECT_EQ(*pushed[0], "");
 }
+
+#ifdef _WIN32
+
+namespace {
+
+// The Low label a process of an AppContainer leaves on what it makes (decision 181).
+bool set_low_label(std::filesystem::path const& file)
+{
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NW;;;LW)", SDDL_REVISION_1, &descriptor, nullptr)) return false;
+    PACL sacl = nullptr;
+    BOOL present = FALSE, defaulted = FALSE;
+    bool const ok = ::GetSecurityDescriptorSacl(descriptor, &present, &sacl, &defaulted)
+                    && ::SetNamedSecurityInfoW(const_cast<wchar_t*>(file.c_str()), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr,
+                           nullptr, sacl) == ERROR_SUCCESS;
+    ::LocalFree(descriptor);
+    return ok;
+}
+
+bool has_low_label(std::filesystem::path const& file)
+{
+    PACL sacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (::GetNamedSecurityInfoW(file.c_str(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, &sacl, &descriptor) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool low = false;
+    for (DWORD i = 0; sacl && i < sacl->AceCount; ++i) {
+        ACE_HEADER* ace = nullptr;
+        if (!::GetAce(sacl, i, reinterpret_cast<LPVOID*>(&ace)) || ace->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+        auto const sid = static_cast<PSID>(&reinterpret_cast<SYSTEM_MANDATORY_LABEL_ACE*>(ace)->SidStart);
+        low = *::GetSidSubAuthority(sid, *::GetSidSubAuthorityCount(sid) - 1u) < SECURITY_MANDATORY_MEDIUM_RID;
+    }
+    ::LocalFree(descriptor);
+    return low;
+}
+
+}
+
+// decision 181: the programs of slices and dev slices that an earlier otok built in the AppContainer lose its Low label
+// when the cache is opened, once (`labels-cleared`); libraries and other files keep theirs
+TEST(cache, clears_the_low_labels_of_programs_once)
+{
+    test::temp_dir dir;
+    std::filesystem::path const root = dir.path() / "cache";
+    std::filesystem::path const child = path_from_utf8(OTOK_TEST_CHILD);
+    std::filesystem::path const prefix = root / "builds" / "tool" / "1.0-r1" / "slices" / "0123" / "prefix";
+    std::filesystem::path const dev_prefix = root / "dev" / "project" / "tool-native" / "prefix";
+    std::filesystem::path const program = prefix / "bin" / "tool.exe";
+    std::filesystem::path const dev_program = dev_prefix / "bin" / "tool.exe";
+    std::filesystem::path const text = prefix / "share" / "notes.txt";
+    for (auto const& p : {program, dev_program, text}) std::filesystem::create_directories(p.parent_path());
+    std::filesystem::copy_file(child, program);
+    std::filesystem::copy_file(child, dev_program);
+    dir.write("cache/builds/tool/1.0-r1/slices/0123/prefix/share/notes.txt", "notes\n");
+    dir.write("cache/layout", "1\n");
+    // a library: a DLL of the build directory, otok's own
+    std::filesystem::path const library = prefix / "bin" / "tool.dll";
+    std::filesystem::path const built_dll = child.parent_path() / "otok-sandbox.dll";
+    bool const with_library = std::filesystem::exists(built_dll);
+    if (with_library) std::filesystem::copy_file(built_dll, library);
+    for (auto const& p : {program, dev_program, text}) ASSERT_TRUE(set_low_label(p)) << path_to_utf8(p);
+    if (with_library) ASSERT_TRUE(set_low_label(library));
+    ASSERT_TRUE(has_low_label(program));
+    {
+        auto cache = cache_store::open(root);
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+    }
+    EXPECT_FALSE(has_low_label(program));
+    EXPECT_FALSE(has_low_label(dev_program));
+    EXPECT_TRUE(has_low_label(text));
+    if (with_library) EXPECT_TRUE(has_low_label(library));
+    EXPECT_TRUE(std::filesystem::exists(root / "labels-cleared"));
+    // once: a program labelled afterwards keeps it
+    ASSERT_TRUE(set_low_label(program));
+    {
+        auto cache = cache_store::open(root);
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+    }
+    EXPECT_TRUE(has_low_label(program));
+}
+
+#endif

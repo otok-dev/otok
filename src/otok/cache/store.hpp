@@ -182,9 +182,11 @@ public:
     // conversion, filters or export attributes). `tag` (may be empty) is the tag of the commit, fetched
     // first; a tag pointing elsewhere is an error. With `submodules`, every submodule is checked out at
     // its recorded commit, recursively. `library` names whose input it is (mirrors-only), may be empty. Without
-    // `from_stores`, the commits are asked only of the stores with `publish-sources` (cache_download::from_stores).
+    // `from_stores`, the commits are asked only of the stores with `publish-sources` (cache_download::from_stores). Not `shared`
+    // (an index read through git, docs/PLAN.md decision 184): the stores of the build cache are neither asked for the commit
+    // nor given it.
     result<std::filesystem::path> git_tree(std::string const& url, std::string const& commit, std::string const& tag,
-        bool submodules, git_tool const& git, std::string const& library = {}, bool from_stores = true);
+        bool submodules, git_tool const& git, std::string const& library = {}, bool from_stores = true, bool shared = true);
 
     // sources/git-<commit>-<path hash>/ (cache.md 5): the directory `path` of `commit` alone, at the root of
     // the entry, for recipe trees; the whole tree of git_tree when `path` is empty. `purpose` says what the commit is fetched
@@ -217,7 +219,7 @@ public:
 private:
     // git/<url key>/ containing `commit`.
     result<std::filesystem::path> git_repository(std::string const& url, std::string const& commit, std::string const& tag,
-        git_tool const& git, std::string const& library, bool from_stores, std::string const& purpose = {});
+        git_tool const& git, std::string const& library, bool from_stores, std::string const& purpose = {}, bool shared = true);
 
     // open and try_open_exclusive; without `wait`, nothing when cache.lock is held in a conflicting mode.
     static result<std::optional<cache_store>> open_with(std::filesystem::path const& root, cache_notices notices, cache_access access,

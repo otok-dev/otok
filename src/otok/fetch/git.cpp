@@ -81,6 +81,13 @@ result<std::string> run_git(git_tool const& git, std::vector<std::string> const&
 {
     process_spec spec;
     spec.argv.push_back(path_to_utf8(git.program));
+    // the lines of what git writes as given, whatever the machine's configuration: Git for Windows sets core.autocrlf true
+    // in its system gitconfig, and `apply` wrote the lines a patch changed with CRLF there, LF elsewhere, under the same key
+    // (docs/PLAN.md decision 182); `archive` of the cache's repositories has its own guard, their info/attributes
+    for (char const* setting : {"core.autocrlf=false", "core.eol=lf"}) {
+        spec.argv.push_back("-c");
+        spec.argv.push_back(setting);
+    }
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
     spec.env = git.env;
     spec.env["GIT_TERMINAL_PROMPT"] = "0";  // fail instead of waiting for a password nobody types

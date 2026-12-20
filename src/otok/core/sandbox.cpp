@@ -9,7 +9,9 @@
 #include <cwctype>
 #include <iterator>
 #include <string_view>
+#include <system_error>
 
+#include "otok/core/binary.hpp"
 #include "otok/core/fs.hpp"
 #include "otok/core/virtual_drives.hpp"
 
@@ -581,6 +583,51 @@ result<void> grant_sandbox_access([[maybe_unused]] host_sandbox const& host, [[m
     }
 #endif
     return {};
+}
+
+result<std::size_t> clear_low_labels([[maybe_unused]] fs::path const& root)
+{
+    std::size_t cleared = 0;
+#ifdef _WIN32
+    std::error_code ec;
+    fs::path const top = long_path(root);
+    if (!fs::exists(top, ec)) return cleared;
+    for (auto it = fs::recursive_directory_iterator{top, ec}; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+        std::error_code fec;
+        if (it->is_symlink(fec) || !it->is_regular_file(fec)) continue;
+        if (binary_kind_of(it->path()) != binary_kind::pe_other) continue;
+        std::wstring const name = it->path().wstring();
+        PACL sacl = nullptr;
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        if (DWORD const error = ::GetNamedSecurityInfoW(name.c_str(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, &sacl, &descriptor);
+            error != ERROR_SUCCESS) {
+            return fail("cannot read the integrity label of '" + path_to_utf8(plain_path(it->path())) + "': " + std::system_category().message(static_cast<int>(error)));
+        }
+        bool low = false;
+        for (DWORD i = 0; sacl && i < sacl->AceCount; ++i) {
+            ACE_HEADER* ace = nullptr;
+            if (!::GetAce(sacl, i, reinterpret_cast<LPVOID*>(&ace)) || ace->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+            auto const sid = static_cast<PSID>(&reinterpret_cast<SYSTEM_MANDATORY_LABEL_ACE*>(ace)->SidStart);
+            UCHAR const count = *::GetSidSubAuthorityCount(sid);
+            if (count && *::GetSidSubAuthority(sid, count - 1u) < SECURITY_MANDATORY_MEDIUM_RID) low = true;
+        }
+        ::LocalFree(descriptor);
+        if (!low) continue;
+        // a label of no entry: the file is Medium again, as a file without one is
+        alignas(ACL) unsigned char buffer[sizeof(ACL)];
+        auto const empty = reinterpret_cast<PACL>(buffer);
+        ::InitializeAcl(empty, sizeof buffer, ACL_REVISION);
+        if (DWORD const error = ::SetNamedSecurityInfoW(const_cast<wchar_t*>(name.c_str()), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr,
+                nullptr, empty);
+            error != ERROR_SUCCESS) {
+            return fail("cannot clear the integrity label of '" + path_to_utf8(plain_path(it->path())) + "': "
+                + std::system_category().message(static_cast<int>(error)));
+        }
+        ++cleared;
+    }
+    if (ec) return fail("cannot read '" + path_to_utf8(root) + "': " + ec.message());
+#endif
+    return cleared;
 }
 
 result<std::vector<fs::path>> sandbox_unreadable([[maybe_unused]] host_sandbox const& host, [[maybe_unused]] std::vector<fs::path> const& paths)

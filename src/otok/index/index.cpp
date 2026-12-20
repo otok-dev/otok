@@ -1202,7 +1202,9 @@ result<std::filesystem::path> index_checkout(std::string const& url, std::string
             if (auto ok = write_file_atomic(state, commit + "\n"); !ok) return std::unexpected{ok.error()};
         }
     }
-    auto tree = cache.git_tree(url, commit, "", false, *git);
+    // the stores of the build cache neither asked nor given: its HEAD moves with every merge, a pack of each would pile up
+    // unused, and an organization's own index would go to its stores unasked (docs/PLAN.md decision 184)
+    auto tree = cache.git_tree(url, commit, "", false, *git, {}, true, false);
     if (!tree) return fail("cannot read the index " + in_quotes(url) + ": " + tree.error().message);
     return std::move(*tree);
 }

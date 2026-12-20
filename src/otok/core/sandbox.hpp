@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -64,6 +65,13 @@ struct sandbox_launch
 // is walked once; a readable directory whose ACL otok may not change (Program Files) is left as it is, readable to
 // every AppContainer anyway. Elsewhere nothing.
 result<void> grant_sandbox_access(host_sandbox const& host, sandbox_spec const& spec);
+
+// Windows: removes a mandatory label below Medium from the executables (PE images other than DLLs) under `root`; how many
+// it changed. A process of an AppContainer leaves the label Low on every file it makes, and a program whose file has it
+// runs at Low integrity wherever it is started, outside the container too: it and its children cannot write the user's
+// directories (ninja's `.ninja_lock`, cl's objects, cl failing with 0xC0000142; docs/PLAN.md decision 181). Libraries keep
+// theirs: what loads them keeps its level. Elsewhere nothing.
+result<std::size_t> clear_low_labels(std::filesystem::path const& root);
 
 // Windows: of `paths`, those the AppContainer of `host` cannot read and run (a directory listed and passed through, a
 // file read and executed), as the kernel decides for a process of the container started by this one: Authz with the

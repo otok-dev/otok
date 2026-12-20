@@ -212,7 +212,15 @@ TEST(process, exit_status)
 
     process_exit status;
     status.code = static_cast<int>(0xC0000005u);
-    EXPECT_EQ(describe_exit(status), "exit code 0xC0000005");
+    EXPECT_EQ(describe_exit(status), "termination status 0xC0000005 (STATUS_ACCESS_VIOLATION)");
+    status.code = static_cast<int>(0xC0000008u);
+    EXPECT_EQ(describe_exit(status), "termination status 0xC0000008 (STATUS_INVALID_HANDLE)");
+    // of facility 0 but unnamed: a status still
+    status.code = static_cast<int>(0xC0001234u);
+    EXPECT_EQ(describe_exit(status), "termination status 0xC0001234");
+    // exit(-1): a value of the program
+    status.code = -1;
+    EXPECT_EQ(describe_exit(status), "exit code 0xFFFFFFFF");
 }
 
 #ifdef _WIN32

@@ -91,6 +91,32 @@ TEST(windows_target, names_the_architectures_of_vcvarsall)
     EXPECT_EQ(target::windows::detail::vcvars_arch("arm64", "x86_64"), "arm64_x64");
 }
 
+// what Visual Studio adds to PATH beside its toolchain is left out, VCPKG_ROOT too; the rest kept in its order, the
+// variable's name as given (docs/PLAN.md decision 183)
+TEST(windows_target, hides_what_visual_studio_adds_beside_its_toolchain)
+{
+    std::string const vs = "C:\\Program Files\\Microsoft Visual Studio\\18\\Community";
+    env_vars env{{"Path", vs + "\\VC\\Tools\\MSVC\\14.52.37025\\bin\\HostX64\\x64;"
+                          + vs + "\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin;"
+                          + vs + "\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja\\;"
+                          + vs + "\\Common7\\IDE\\CommonExtensions\\Microsoft\\TestWindow;"
+                          + vs + "\\Common7\\IDE\\Extensions\\Microsoft\\CodeCoverage.Console;"
+                          + vs + "\\VC\\vcpkg;"
+                          + vs + "\\MSBuild\\Current\\Bin\\amd64;"
+                          + vs + "\\VC\\Linux\\bin\\ConnectionManagerExe;"
+                          + "C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64;;C:\\Windows\\system32"},
+        {"VCPKG_ROOT", vs + "\\VC\\vcpkg"}, {"VCToolsVersion", "14.52.37025"}};
+    auto const hidden = target::windows::detail::hide_visual_studio_extras(env);
+    EXPECT_EQ(env.at("Path"), vs + "\\VC\\Tools\\MSVC\\14.52.37025\\bin\\HostX64\\x64;" + vs + "\\MSBuild\\Current\\Bin\\amd64;"
+                                  + "C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64;C:\\Windows\\system32");
+    EXPECT_FALSE(env.contains("VCPKG_ROOT"));
+    EXPECT_EQ(env.at("VCToolsVersion"), "14.52.37025");
+    EXPECT_EQ(hidden, (std::vector<std::string>{vs + "\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin",
+                          vs + "\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja\\", vs + "\\Common7\\IDE\\CommonExtensions\\Microsoft\\TestWindow",
+                          vs + "\\Common7\\IDE\\Extensions\\Microsoft\\CodeCoverage.Console", vs + "\\VC\\vcpkg",
+                          vs + "\\VC\\Linux\\bin\\ConnectionManagerExe"}));
+}
+
 TEST(windows_target, parses_the_output_of_set)
 {
     env_vars const vars = target::windows::detail::parse_set_output("ALLUSERSPROFILE=C:\\ProgramData\r\nINCLUDE=a;b=c\r\n=C:=C:\\\r\nempty=\r\n");

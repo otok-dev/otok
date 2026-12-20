@@ -13,13 +13,16 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #include "otok/core/executor.hpp"
 #include "otok/core/file_lock.hpp"
 #include "otok/core/fs.hpp"
 #include "otok/core/paths.hpp"
 #include "otok/core/process.hpp"
+#include "otok/core/sandbox.hpp"
 #include "otok/core/sha256.hpp"
 #include "otok/fetch/archive.hpp"
 #include "otok/fetch/git.hpp"
@@ -39,7 +42,8 @@ constexpr std::string_view cachedir_tag =
 bool is_layout_name(std::string const& name)
 {
     static std::set<std::string, std::less<>> const names{
-        "CACHEDIR.TAG", "layout", "downloads", "git", "index", "view", "sources", "builds", "dev", "projects", "failed", "tmp", "gc-stamp"};
+        "CACHEDIR.TAG", "layout", "downloads", "git", "index", "view", "sources", "builds", "dev", "projects", "failed", "tmp", "gc-stamp",
+        "labels-cleared"};
     return names.contains(name) || name.ends_with(".lock") || name.ends_with(".tmp");
 }
 
@@ -69,6 +73,40 @@ result<void> check_layout(fs::path const& root)
     }
     if (ec) return fail("cannot read '" + path_to_utf8(root) + "': " + ec.message());
     return write_file_atomic(file, std::to_string(cache_layout) + "\n");
+}
+
+// Windows, once per cache: the programs of slices built in the AppContainer by an earlier otok keep the Low label
+// it left on them (docs/PLAN.md decision 181); cleared in every slice and dev slice, then `labels-cleared` is written.
+// Best effort: what cannot be changed keeps its label, as before.
+void clear_old_labels([[maybe_unused]] fs::path const& root)
+{
+#ifdef _WIN32
+    std::error_code ec;
+    fs::path const stamp = root / "labels-cleared";
+    if (fs::exists(stamp, ec)) return;
+    // builds/<library>/<version>/slices/<key>/prefix and dev/<project>/<slice>/prefix
+    auto const prefixes = [&](fs::path const& top, std::vector<std::string_view> const& inner, auto const& each) {
+        std::vector<fs::path> level{top};
+        for (std::string_view const step : inner) {
+            std::vector<fs::path> next;
+            for (fs::path const& dir : level) {
+                if (!step.empty()) {
+                    next.push_back(dir / step);
+                    continue;
+                }
+                for (auto const& e : fs::directory_iterator{long_path(dir), ec})
+                    if (e.is_directory(ec)) next.push_back(dir / e.path().filename());
+                ec.clear();
+            }
+            level = std::move(next);
+        }
+        for (fs::path const& dir : level) each(dir / "prefix");
+    };
+    auto const clear = [](fs::path const& prefix) { (void)clear_low_labels(prefix); };
+    prefixes(root / "builds", {"", "", "slices", ""}, clear);
+    prefixes(root / "dev", {"", ""}, clear);
+    (void)write_file_atomic(stamp, "");
+#endif
 }
 
 std::string random_suffix()
@@ -488,6 +526,7 @@ result<std::optional<cache_store>> cache_store::open_with(fs::path const& root, 
     if (!fs::exists(root / "CACHEDIR.TAG", ec)) {
         if (auto ok = write_file_atomic(root / "CACHEDIR.TAG", cachedir_tag); !ok) return std::unexpected{ok.error()};
     }
+    clear_old_labels(root);
     setup->release();
 
     auto s = std::make_unique<state>();
@@ -1026,7 +1065,7 @@ result<fs::path> cache_store::unpacked_archive(std::string const& sha256)
 }
 
 result<fs::path> cache_store::git_repository(std::string const& url, std::string const& commit, std::string const& tag,
-    git_tool const& git, std::string const& library, bool from_stores, std::string const& purpose)
+    git_tool const& git, std::string const& library, bool from_stores, std::string const& purpose, bool shared)
 {
     fs::path const repo = state_->root / "git" / git_url_key(url);
     fs::path const log = state_->tmp / "git.log";
@@ -1111,7 +1150,7 @@ result<fs::path> cache_store::git_repository(std::string const& url, std::string
     std::vector<location> locations;
     for (std::string& u : levels.rewritten) locations.push_back({std::move(u)});
     for (source_store const& s : state_->source_stores) {
-        if (from_stores || s.publish) locations.push_back({{}, &s.store});
+        if (shared && (from_stores || s.publish)) locations.push_back({{}, &s.store});
     }
     if (!levels.own.empty()) locations.push_back({std::move(levels.own)});
     if (locations.empty()) return fail("no url-rewrite covers " + url + ", and mirrors-only is set");
@@ -1131,7 +1170,7 @@ result<fs::path> cache_store::git_repository(std::string const& url, std::string
         auto ok = fetch_from(l.url);
         if (ok) {
             // checked by its hash: given to the stores that take inputs, its ref naming it for the pack (cache.md 12.5)
-            if (std::ranges::any_of(state_->source_stores, &source_store::push)
+            if (shared && std::ranges::any_of(state_->source_stores, &source_store::push)
                 && run_git(git, {git_dir, "update-ref", "refs/otok/" + commit, commit}, state_->tmp, log)) {
                 state_->upload_commit(url, commit, repo, git, purpose);
             }
@@ -1146,11 +1185,11 @@ result<fs::path> cache_store::git_repository(std::string const& url, std::string
 }
 
 result<fs::path> cache_store::git_tree(std::string const& url, std::string const& commit, std::string const& tag, bool submodules,
-    git_tool const& git, std::string const& library, bool from_stores)
+    git_tool const& git, std::string const& library, bool from_stores, bool shared)
 {
     std::string const name = "git-" + commit + (submodules ? "-submodules" : "");
     return ensure(state_->root / "sources" / name, "exporting " + commit + " of " + url, [&](fs::path const& staging) -> result<void> {
-        auto repo = git_repository(url, commit, tag, git, library, from_stores);
+        auto repo = git_repository(url, commit, tag, git, library, from_stores, {}, shared);
         if (!repo) return std::unexpected{repo.error()};
         fs::path const log = state_->tmp / "git.log";
         std::string const git_dir = "--git-dir=" + path_to_utf8(*repo);
@@ -1189,7 +1228,7 @@ result<fs::path> cache_store::git_tree(std::string const& url, std::string const
             if (!entry) return std::unexpected{entry.error()};
             if (!entry->starts_with("160000 commit ")) continue;  // listed in .gitmodules but not a submodule here
             std::string const sub_commit = entry->substr(14, 40);
-            auto subtree = git_tree(resolve_submodule_url(url, sub_url), sub_commit, {}, true, git, library, from_stores);
+            auto subtree = git_tree(resolve_submodule_url(url, sub_url), sub_commit, {}, true, git, library, from_stores, shared);
             if (!subtree) return fail("submodule '" + module + "': " + subtree.error().message);
             fs::path const target = staging / path_from_utf8(path);
             fs::remove_all(long_path(target), ec);

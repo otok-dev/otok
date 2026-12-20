@@ -632,9 +632,35 @@ std::string describe_exit(process_exit const& e)
 {
     if (e.signal != 0) return "terminated by signal " + std::to_string(e.signal);
     if (e.code < 0) {
-        // Windows: an NTSTATUS such as 0xC0000005 (access violation)
+        auto const code = static_cast<unsigned>(e.code);
         std::array<char, 16> hex;
-        std::snprintf(hex.data(), hex.size(), "0x%08X", static_cast<unsigned>(e.code));
+        std::snprintf(hex.data(), hex.size(), "0x%08X", code);
+        // Windows: the status of a process the system ended (an exception it did not handle, mostly), not a value the
+        // program returned; one of facility 0 or MSVC's C++ exception
+        struct named_status
+        {
+            unsigned code;
+            char const* name;
+        };
+        static constexpr named_status names[] = {
+            {0x80000003u, "STATUS_BREAKPOINT"},
+            {0xC0000005u, "STATUS_ACCESS_VIOLATION"},
+            {0xC0000008u, "STATUS_INVALID_HANDLE"},
+            {0xC000001Du, "STATUS_ILLEGAL_INSTRUCTION"},
+            {0xC0000094u, "STATUS_INTEGER_DIVIDE_BY_ZERO"},
+            {0xC00000FDu, "STATUS_STACK_OVERFLOW"},
+            {0xC0000135u, "STATUS_DLL_NOT_FOUND"},
+            {0xC0000139u, "STATUS_ENTRYPOINT_NOT_FOUND"},
+            {0xC000013Au, "STATUS_CONTROL_C_EXIT"},
+            {0xC0000142u, "STATUS_DLL_INIT_FAILED"},
+            {0xC0000235u, "STATUS_HANDLE_NOT_CLOSABLE"},
+            {0xC0000374u, "STATUS_HEAP_CORRUPTION"},
+            {0xC0000409u, "STATUS_STACK_BUFFER_OVERRUN"},
+            {0xE06D7363u, "an unhandled C++ exception"},
+        };
+        for (auto const& n : names)
+            if (n.code == code) return std::string{"termination status "} + hex.data() + " (" + n.name + ")";
+        if ((code & 0xFFFF0000u) == 0xC0000000u) return std::string{"termination status "} + hex.data();
         return std::string{"exit code "} + hex.data();
     }
     return "exit code " + std::to_string(e.code);

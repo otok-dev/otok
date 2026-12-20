@@ -135,6 +135,33 @@ int run(std::vector<std::string> args)
         DWORD const flags = limits.BasicLimitInformation.LimitFlags;
         if (flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) std::cout << "kill-on-close\n";
         if (flags & JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION) std::cout << "die-on-exception\n";
+    } else if (command == "copy-self" && args.size() == 2) {
+        // a program made by a process (in a container: with the Low label it leaves, decision 181)
+        wchar_t self[MAX_PATH];
+        DWORD const n = ::GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::filesystem::path const to{std::u8string{args[1].begin(), args[1].end()}};
+        std::cout << (n && ::CopyFileW(self, to.c_str(), FALSE) ? std::string{"copied"} : std::to_string(::GetLastError())) << '\n';
+    } else if (command == "write" && args.size() == 2) {
+        // whether this process may make a file there (a Low process may not in a directory of Medium)
+        std::filesystem::path const file{std::u8string{args[1].begin(), args[1].end()}};
+        HANDLE const h = ::CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        std::cout << (h != INVALID_HANDLE_VALUE ? std::string{"written"} : std::to_string(::GetLastError())) << '\n';
+        if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+    } else if (command == "bad-handle" && args.size() == 2) {
+        // a handle that is not one used ("wait", "set") or closed ("close"), with strict handle checks: the kernel raises
+        // STATUS_INVALID_HANDLE for the first two (not for a close), which ends the process (otok-sandbox.dll notes it, decision 180)
+        PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict{};
+        strict.RaiseExceptionOnInvalidHandleReference = 1;
+        strict.HandleExceptionsPermanentlyEnabled = 1;
+        if (!::SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy, &strict, sizeof strict)) {
+            std::cout << "no-policy " << ::GetLastError() << '\n';
+            return 0;
+        }
+        HANDLE const bad = reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(0x7ff4));
+        if (args[1] == "close") ::CloseHandle(bad);
+        else if (args[1] == "wait") ::WaitForSingleObject(bad, 0);
+        else ::SetEvent(bad);
+        std::cout << "survived\n";
     } else if (command == "error-mode") {
         UINT const mode = ::GetErrorMode();
         if (mode & SEM_FAILCRITICALERRORS) std::cout << "fail-critical-errors\n";

@@ -40,9 +40,12 @@
 //      exception inside; LLVM's handler of exceptions takes it for a crash. A process without a package has no broker.
 //  20. symbolic links on a virtual drive, which CreateSymbolicLinkW of Windows 24H2 and newer refuses, made with
 //      FSCTL_SET_REPARSE_POINT.
+//  21. the exceptions of a handle that is not one (STATUS_INVALID_HANDLE, STATUS_HANDLE_NOT_CLOSABLE) as they are raised, and
+//      every exception that ends the process, written into sandbox.log with where they were raised and the frames that
+//      led there (docs/PLAN.md decision 180).
 // The DLL passes itself and the payload (otok/core/sandbox_windows.hpp) to every child through CreateProcessW/A; a 32-bit
 // child runs without it, noted in sandbox.log (docs/PLAN.md decision 173). Without a container in the payload
-// (sandbox = false) it does 14, 15 and 20 alone.
+// (sandbox = false) it does 14, 15, 20 and 21 alone.
 
 #include <windows.h>
 #include <winioctl.h>
@@ -120,6 +123,125 @@ void write_log(std::wstring_view what, std::wstring_view name, NTSTATUS status, 
         ::CloseHandle(file);
     }
     in_log = false;
+}
+
+// --- exceptions (21) -------------------------------------------------------------------------------------------------
+
+constexpr DWORD status_invalid_handle = 0xC0000008L;
+constexpr DWORD status_handle_not_closable = 0xC0000235L;
+constexpr int max_frames = 16;
+
+// The addresses of the faulting thread's frames, from its context, unwound by the tables of the images; the walk stops at
+// the first address it cannot read. No C++ objects here: __try.
+int frames_of(CONTEXT const* faulting, DWORD64 (&out)[max_frames])
+{
+    int n = 0;
+#if defined(_M_X64)
+    CONTEXT context = *faulting;
+    __try {
+        while (n < max_frames && context.Rip) {
+            out[n++] = context.Rip;
+            DWORD64 image = 0;
+            PRUNTIME_FUNCTION const function = ::RtlLookupFunctionEntry(context.Rip, &image, nullptr);
+            if (!function) {  // a leaf function: the return address on top of the stack
+                context.Rip = *reinterpret_cast<DWORD64 const*>(context.Rsp);
+                context.Rsp += 8;
+                continue;
+            }
+            PVOID handler_data = nullptr;
+            DWORD64 establisher = 0;
+            ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, function, &context, &handler_data, &establisher, nullptr);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+#else
+    (void)faulting;
+    (void)out;
+#endif
+    return n;
+}
+
+// "<module>+0x<offset>" of an address, "0x<address>" outside every image.
+std::wstring code_place(DWORD64 address)
+{
+    wchar_t text[MAX_PATH + 40];
+    PVOID base = nullptr;
+    if (::RtlPcToFileHeader(reinterpret_cast<PVOID>(address), &base) && base) {
+        wchar_t path[MAX_PATH];
+        DWORD const n = ::GetModuleFileNameW(static_cast<HMODULE>(base), path, MAX_PATH);
+        std::wstring_view name(path, n);
+        if (auto const slash = name.rfind(L'\\'); slash != std::wstring_view::npos) name.remove_prefix(slash + 1);
+        if (name.empty()) name = L"?";
+        ::swprintf_s(text, L"%.*ls+0x%llx", static_cast<int>(name.size()), name.data(),
+            static_cast<unsigned long long>(address - reinterpret_cast<DWORD64>(base)));
+    } else
+        ::swprintf_s(text, L"0x%llx", static_cast<unsigned long long>(address));
+    return text;
+}
+
+// A line of sandbox.log for an exception: `what`, then where it was raised and the frames that led there, comma-separated,
+// then its code: "<pid> <program> unhandled-exception ntdll.dll+0x9f2a4,KERNELBASE.dll+0x3c1e2,… 0xc0000008".
+void log_exception(wchar_t const* what, EXCEPTION_POINTERS const* e)
+{
+    DWORD64 frames[max_frames]{};
+    int const n = e->ContextRecord ? frames_of(e->ContextRecord, frames) : 0;
+    std::wstring places = code_place(reinterpret_cast<DWORD64>(e->ExceptionRecord->ExceptionAddress));
+    // the first frame is where it was raised again, unless the context is that of a caller (RaiseException)
+    for (int i = 0; i < n; ++i)
+        if (i || frames[i] != reinterpret_cast<DWORD64>(e->ExceptionRecord->ExceptionAddress)) places.append(L",").append(code_place(frames[i]));
+    write_log(what, places, static_cast<NTSTATUS>(e->ExceptionRecord->ExceptionCode), false);
+}
+
+void log_exception_guarded(wchar_t const* what, EXCEPTION_POINTERS const* e)
+{
+    __try {
+        log_exception(what, e);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Hook 21: the exceptions of a handle closed or used that is not one (the kernel raises them where strict handle checks are
+// on, ntdll where a wait it makes fails: a handle closed twice, its number taken meanwhile by another object, closed
+// under that one's owner), as they are raised, whether handled or not: at most 20 per process.
+LONG WINAPI on_exception(EXCEPTION_POINTERS* e)
+{
+    static LONG logged = 0;
+    DWORD const code = e && e->ExceptionRecord ? e->ExceptionRecord->ExceptionCode : 0;
+    if ((code == status_invalid_handle || code == status_handle_not_closable) && InterlockedIncrement(&logged) <= 20)
+        log_exception_guarded(L"exception", e);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// ... and every exception that ends the process, which otok's job ends without a report (docs/PLAN.md decision 74): its
+// status alone was all a build's failure told (docs/PLAN.md decision 180). The filter stays the process's top-level one:
+// the filter a program sets (the startup code of MSVC sets one in every program, calling no other) is kept and called
+// after the line is written, and what SetUnhandledExceptionFilter returns is the program's own previous one.
+using set_unhandled_exception_filter_t = LPTOP_LEVEL_EXCEPTION_FILTER(WINAPI*)(LPTOP_LEVEL_EXCEPTION_FILTER);
+set_unhandled_exception_filter_t real_set_unhandled_exception_filter;
+LPTOP_LEVEL_EXCEPTION_FILTER program_filter;
+
+LONG WINAPI on_unhandled_exception(EXCEPTION_POINTERS* e)
+{
+    if (e && e->ExceptionRecord) log_exception_guarded(L"unhandled-exception", e);
+    LPTOP_LEVEL_EXCEPTION_FILTER const program = reinterpret_cast<LPTOP_LEVEL_EXCEPTION_FILTER>(
+        ::InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&program_filter), nullptr, nullptr));
+    return program ? program(e) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+LPTOP_LEVEL_EXCEPTION_FILTER WINAPI hook_set_unhandled_exception_filter(LPTOP_LEVEL_EXCEPTION_FILTER filter)
+{
+    return reinterpret_cast<LPTOP_LEVEL_EXCEPTION_FILTER>(
+        ::InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&program_filter), reinterpret_cast<PVOID>(filter)));
+}
+
+// Before the hooks are attached, which attach SetUnhandledExceptionFilter (if found here) too.
+void watch_exceptions()
+{
+    ::AddVectoredExceptionHandler(1, &on_exception);
+    real_set_unhandled_exception_filter = reinterpret_cast<set_unhandled_exception_filter_t>(
+        ::GetProcAddress(::GetModuleHandleW(L"kernelbase.dll"), "SetUnhandledExceptionFilter"));
+    // a filter set before this DLL ran stays the program's
+    if (real_set_unhandled_exception_filter) program_filter = real_set_unhandled_exception_filter(&on_unhandled_exception);
 }
 
 void log_denied(wchar_t const* what, POBJECT_ATTRIBUTES oa, ACCESS_MASK access, NTSTATUS status)
@@ -1491,6 +1613,7 @@ void install()
     attach(real_find_next_file_a, kernelbase, "FindNextFileA", &hook_find_next_file_a);
     attach(real_find_next_file_w, kernelbase, "FindNextFileW", &hook_find_next_file_w);
     attach(real_find_close, kernelbase, "FindClose", &hook_find_close);
+    attach(real_set_unhandled_exception_filter, kernelbase, "SetUnhandledExceptionFilter", &hook_set_unhandled_exception_filter);
     attach_symbolic_links(kernelbase);
     ::DetourTransactionCommit();
 }
@@ -1516,6 +1639,7 @@ void install_drives_only()
     attach(real_create_process_w, kernelbase, "CreateProcessW", &hook_create_process_w);
     attach(real_create_process_a, kernelbase, "CreateProcessA", &hook_create_process_a);
     attach(real_get_final_path_name_by_handle_w, kernelbase, "GetFinalPathNameByHandleW", &hook_get_final_path_name_by_handle_w);
+    attach(real_set_unhandled_exception_filter, kernelbase, "SetUnhandledExceptionFilter", &hook_set_unhandled_exception_filter);
     attach_symbolic_links(kernelbase);
     ::DetourTransactionCommit();
 }
@@ -1539,6 +1663,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         auto const& v = the_payload.variables[i];
         ::SetEnvironmentVariableW(restored_variables[i], v.present ? v.value : nullptr);
     }
+    watch_exceptions();
     if (!the_payload.container_sid[0]) {
         install_drives_only();
         return TRUE;

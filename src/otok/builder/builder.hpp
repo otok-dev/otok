@@ -307,6 +307,23 @@ void restore_launched_programs(std::filesystem::path const& root, std::filesyste
 // ("<pid> <parent> started-32-bit <path of the program> <status>", docs/PLAN.md decision 173); none without the file.
 std::vector<std::string> programs_32_bit(std::filesystem::path const& sandbox_log);
 
+// An exception otok-sandbox.dll noted in sandbox.log ("<pid> <program> exception|unhandled-exception <places> <code>",
+// docs/PLAN.md decision 180): one that ended its process (`unhandled`), or a handle's raised as it happened.
+struct sandbox_exception
+{
+    std::string process;  // the id
+    std::string program;  // the file name
+    bool unhandled = false;
+    unsigned code = 0;
+    std::vector<std::string> places;  // where it was raised, then the frames that led there: "<module>+0x<offset>"
+};
+
+// The exceptions of `sandbox_log` in order; an exception raised and then not handled once, as unhandled; none without the file.
+std::vector<sandbox_exception> sandbox_exceptions(std::filesystem::path const& sandbox_log);
+
+// A failed build's hint of them; empty for none.
+std::string text_of_sandbox_exceptions(std::vector<sandbox_exception> const& exceptions);
+
 // The libraries `p`'s own recipe exports in configuration `c` (`[deps.<library>] export = true` with a `when` that holds):
 // never hidden in its dynamic slices, and the key `exports` of those (cache-key.md 3, docs/PLAN.md decision 178).
 std::set<std::string> exported_libraries(resolved_package const& p, std::size_t c, std::string const& os, std::string const& platform);

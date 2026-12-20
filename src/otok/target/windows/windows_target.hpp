@@ -36,6 +36,11 @@ namespace detail {
 // The variables printed by cmd's `set` ("NAME=value" lines).
 env_vars parse_set_output(std::string_view text);
 
+// Leaves out of the PATH of Visual Studio's environment what it adds beside its toolchain (docs/PLAN.md decision 183): the
+// CMake and Ninja of the IDE, its vcpkg, the test, coverage and Linux connection tools; a build sees CMake and Ninja through
+// the toolchains of its recipe alone. VCPKG_ROOT goes too. The directories left out, as PATH named them.
+std::vector<std::string> hide_visual_studio_extras(env_vars& env);
+
 // The argument of vcvarsall.bat for the build machine's architecture and the slice's: "x64", "x64_arm64", "arm64",
 // "arm64_x64".
 std::string vcvars_arch(std::string_view machine, std::string_view slice);
