@@ -58,7 +58,12 @@ jobs:
         working-directory: index
         run: |
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q origin "refs/pull/$NUMBER/head"
+          # refs/pull/<n>/head may appear some seconds after the event of a new pull request
+          for wait in 5 10 20 30 0; do
+            if git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q origin "refs/pull/$NUMBER/head"; then break; fi
+            if [ "$wait" = 0 ]; then exit 1; fi
+            sleep "$wait"
+          done
           if [ "$(git rev-parse FETCH_HEAD)" != "$HEAD_SHA" ]; then
             echo "the pull request has changed since this event; its newer check decides" >> "$GITHUB_STEP_SUMMARY"
             exit 1

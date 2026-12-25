@@ -389,6 +389,38 @@ TEST(git, gives_the_token_for_one_repository)
         {"GIT_CONFIG_VALUE_2", "Authorization: Basic eC1hY2Nlc3MtdG9rZW46dDE="}}));
 }
 
+// The lines of what git writes are fixed (decision 182), but `status` sees a checkout as its configuration made it: one
+// with CRLF lines by core.autocrlf (actions/checkout on Windows) is clean (decision 187).
+TEST(git, status_through_the_configuration_of_the_checkout)
+{
+    auto git = test::find_test_git();
+    if (!git) GTEST_SKIP() << "git is not installed";
+    test::temp_dir dir;
+    dir.write("crlf.gitconfig", "[core]\n\tautocrlf = true\n\teol = crlf\n");
+    git_tool crlf_git = *git;
+    crlf_git.env["GIT_CONFIG_GLOBAL"] = path_to_utf8(dir.path() / "crlf.gitconfig");
+    auto const in = [&](std::filesystem::path const& cwd, std::vector<std::string> args) {
+        std::vector<std::string> full{"-c", "user.name=otok test", "-c", "user.email=test@otok.invalid", "-c", "init.defaultBranch=main"};
+        full.insert(full.end(), args.begin(), args.end());
+        auto out = run_git(crlf_git, full, cwd, dir.path() / "git.log", true);
+        EXPECT_TRUE(out.has_value()) << (out ? "" : out.error().message);
+        return out.value_or("?");
+    };
+    dir.write("upstream/recipe.toml", "a\nb\n");
+    in(dir.path() / "upstream", {"init", "-q"});
+    in(dir.path() / "upstream", {"add", "."});
+    in(dir.path() / "upstream", {"commit", "-q", "-m", "recipe"});
+    // checked out as actions/checkout does, through the configuration (git's own -c after those of run_git)
+    in(dir.path(), {"-c", "core.autocrlf=true", "-c", "core.eol=crlf", "clone", "-q", path_to_utf8(dir.path() / "upstream"), "work"});
+
+    std::filesystem::path const file = dir.path() / "work" / "recipe.toml";
+    ASSERT_EQ(read_file(file).value_or("?"), "a\r\nb\r\n");  // checked out by the configuration
+    // newer than the index: status compares the contents, not only the times
+    std::filesystem::last_write_time(file, std::filesystem::last_write_time(file) + std::chrono::hours{1});
+    EXPECT_EQ(in(dir.path() / "work", {"status", "--porcelain"}), "");
+    EXPECT_EQ(in(dir.path() / "work", {"status", "--porcelain", "--", "."}), "");
+}
+
 TEST(git, url_keys_and_submodule_urls)
 {
     std::string const key = git_url_key("https://GitHub.com/OpenSSL/openssl.git/");

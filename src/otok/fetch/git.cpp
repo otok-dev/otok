@@ -83,10 +83,18 @@ result<std::string> run_git(git_tool const& git, std::vector<std::string> const&
     spec.argv.push_back(path_to_utf8(git.program));
     // the lines of what git writes as given, whatever the machine's configuration: Git for Windows sets core.autocrlf true
     // in its system gitconfig, and `apply` wrote the lines a patch changed with CRLF there, LF elsewhere, under the same key
-    // (docs/PLAN.md decision 182); `archive` of the cache's repositories has its own guard, their info/attributes
-    for (char const* setting : {"core.autocrlf=false", "core.eol=lf"}) {
-        spec.argv.push_back("-c");
-        spec.argv.push_back(setting);
+    // (docs/PLAN.md decision 182); `archive` of the cache's repositories has its own guard, their info/attributes.
+    // `status` looks at someone's checkout: through the configuration it was checked out with, else every file a checkout
+    // with CRLF lines holds is changed to it (decision 187: actions/checkout on Windows runners)
+    std::size_t subcommand = 0;
+    while (subcommand < args.size() && args[subcommand].starts_with('-')) {
+        subcommand += args[subcommand] == "-c" || args[subcommand] == "-C" ? 2 : 1;  // their value follows them
+    }
+    if (subcommand >= args.size() || args[subcommand] != "status") {
+        for (char const* setting : {"core.autocrlf=false", "core.eol=lf"}) {
+            spec.argv.push_back("-c");
+            spec.argv.push_back(setting);
+        }
     }
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
     spec.env = git.env;
