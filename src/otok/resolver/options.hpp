@@ -52,6 +52,16 @@ bool condition_holds(condition const& c, merged_options const& options, std::str
 // The system libraries of a product's `link.libraries` whose `when` holds on the target `os` (recipe-toml.md 11).
 std::vector<std::string> link_on(product const& prod, merged_options const& options, std::string_view os);
 
+// The names of the recipe's `[tool] programs` whose `when` holds on the target `os` (recipe-toml.md 3.1): those its tool
+// package builds.
+std::vector<std::string> programs_on(recipe const& r, merged_options const& options, std::string_view os);
+
+// The options of a recipe nobody asks anything of: its defaults.
+merged_options default_options(recipe const& r);
+
+// "option tls is "openssl", os linux": a condition for messages and `otok info`.
+std::string condition_text(condition const& c);
+
 // The option a condition tests, its own or that of its `not`; null when it tests none.
 std::string const* tested_option(condition const& c) noexcept;
 

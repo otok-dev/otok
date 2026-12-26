@@ -201,6 +201,7 @@ The recipe `apotocki/libpng` of the index (hashes of 64 digits and commits of 40
         "c-standard": null,
         "cxx-standard": null,
         "programs": [],
+        "program-conditions": {},
         "options": [],
         "dependencies": [
           {
@@ -323,6 +324,7 @@ What the entry of the variant holds (`index.md` 3, `recipe-toml.md`), every list
 | `linkage` | array of strings | `[recipe] linkage`, its default `["static"]` filled in. |
 | `c-standard`, `cxx-standard` | string or null | The constraints of `[recipe]`; `null`: any. |
 | `programs` | array of strings | `[tool] programs`: what it gives as toolchains, and what a project may deliver (`otok-toml.md` 7.1). |
+| `program-conditions` | object | program → condition (2.2), for the `programs` with a `when` (`recipe-toml.md` 3.1); `{}` when none has one. |
 | `options` | array | `{ name, type, values, default, additive, doc }` of each `[options.<name>]`: `type` as `recipe-toml.md` 8 writes it, `values` an array (empty when the option has none), `default` an option value (`null` for `file`), `doc` what the option does (`recipe-toml.md` 8), `null` for an entry made before index entries had it (`index.md` 3). |
 | `dependencies`, `tool-dependencies` | array | 4.2.3: `[deps.*]`, and `[tool-deps.*]` with the toolchains of `[toolchains]` that are tool dependencies (`recipe-toml.md` 13.1, 13.2). |
 | `recipe-source` | object | `{ git, commit, tag, path }` (`tag`, `path` `null` when the entry has none). |
@@ -625,7 +627,7 @@ remote and `HEAD` of the checkout it is in, if any, and is never published.
 ```text
 {"command":"publish","event":"start","format":1,"otok":"0.6.0"}
 {"checkout":false,"event":"index","index":"https://github.com/otok-dev/index","publisher":"apotocki"}
-{"build-on":["linux/gcc","linux/clang"],"entry":"recipes/apotocki/zlib/linux/1.3.2-r3.toml","event":"recipe","library":"zlib","programs":[],"published":false,"recipe":"apotocki/zlib","revision":3,"source":{"commit":"5c7d…","git":"https://github.com/otok-dev/recipes.git","path":"recipes/zlib/1.3"},"variant":"linux","version":"1.3.2"}
+{"build-on":["linux/gcc","linux/clang"],"entry":"recipes/apotocki/zlib/linux/1.3.2-r3.toml","event":"recipe","library":"zlib","program-conditions":{},"programs":[],"published":false,"recipe":"apotocki/zlib","revision":3,"source":{"commit":"5c7d…","git":"https://github.com/otok-dev/recipes.git","path":"recipes/zlib/1.3"},"variant":"linux","version":"1.3.2"}
 {"adding":1,"event":"limit","exceeded":false,"key":"review-entries-per-day","limit":5,"passes-at":null,"pending":0,"pending-requests":[],"recent":0}
 {"build":1,"environment":"linux/gcc","event":"build","library":"zlib","options":null,"platforms":["linux"],"recipe":"apotocki/zlib","revision":3,"seconds":null,"state":"queued","target":"linux","variant":"linux","version":"1.3.2"}
 {"build":1,"environment":"linux/gcc","event":"build","library":"zlib","options":null,"platforms":["linux"],"recipe":"apotocki/zlib","revision":3,"seconds":null,"state":"building","target":"linux","variant":"linux","version":"1.3.2"}
@@ -640,7 +642,7 @@ remote and `HEAD` of the checkout it is in, if any, and is never published.
 |---|---|---|
 | `start` | as in 9, `command` `"publish"` | First. |
 | `index` | `index` (the repository on GitHub, or the checkout of the index as an absolute path), `checkout` (whether it is a checkout), `publisher` | Once the index and the publisher are known. |
-| `recipe` | `recipe` (the recipe id it is published under, `"<publisher>/<name>"`), `library`, `variant`, `version`, `revision`, `entry` (the path of its entry in the index, `index.md` 3), `source` (`git`, `commit`, `path`: where users fetch it; `path` `null` for a recipe at the root of its repository; `null` with `--working-tree`), `working-tree` (the directory built as it is, with `--working-tree`, an absolute path; else `null`), `published` (whether the index has this entry already, the same: nothing to add), `build-on` (`[platforms] build-on`, `recipe-toml.md` 6, in its order, each environment as in 4.2.2: `"macos/xcode"`, `"*/ndk"`), `programs` (`[tool] programs`, `recipe-toml.md` 3.1; empty for a recipe that is not a tool recipe) | Each recipe, once it is fetched back from its remote and checked, before anything is built. |
+| `recipe` | `recipe` (the recipe id it is published under, `"<publisher>/<name>"`), `library`, `variant`, `version`, `revision`, `entry` (the path of its entry in the index, `index.md` 3), `source` (`git`, `commit`, `path`: where users fetch it; `path` `null` for a recipe at the root of its repository; `null` with `--working-tree`), `working-tree` (the directory built as it is, with `--working-tree`, an absolute path; else `null`), `published` (whether the index has this entry already, the same: nothing to add), `build-on` (`[platforms] build-on`, `recipe-toml.md` 6, in its order, each environment as in 4.2.2: `"macos/xcode"`, `"*/ndk"`), `programs` (`[tool] programs`, `recipe-toml.md` 3.1; empty for a recipe that is not a tool recipe), `program-conditions` (as in 4.2.2) | Each recipe, once it is fetched back from its remote and checked, before anything is built. |
 | `limit` | `key` (of `index.toml`, `index.md` 2; counted as 9.2 says), `limit`, `recent` (the publisher's entries published in the last 24 hours), `pending` (its entries in other open pull requests), `pending-requests` (their numbers), `adding`, `exceeded`, `passes-at` (when the limit lets these entries in by waiting, a time; `null` when it does now or waiting does not help) | Before anything is built, when the index counts the entries of this publisher: a pull request with entries to add, by one who cannot push to the index. When it is exceeded, an error follows (with `--dry-run` a warning). |
 | `build` | `build` (its number, from 1), `state`: `"queued"`, `"building"`, `"built"` or `"failed"`; `recipe`, `library`, `variant`, `version`, `revision`, `target`, `platforms` (those it builds), `environment` (`"linux/gcc"`), `options` (the option set of a `[[publish.check]]`, an object of option values; `null` for the defaults), `seconds` (how long it took, for `"built"` and `"failed"`; else `null`) | Each build of a recipe: one per environment of the recipe this machine has and per option set (`DESIGN` 7.4). All are `"queued"` first, then they build at once (one after another with `-vv`). |
 | `slice`, `skipped`, `linkage-fallback`, `standard`, `diagnostic` | as in 9, with `build`, the number of the build they belong to | What the install of a build reports (its other events are of the temporary project it builds in and are left out). A failed slice is a `slice` event with `state` `"failed"`, its log and hint, then the build's error `diagnostic`. |

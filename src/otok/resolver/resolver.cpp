@@ -29,6 +29,13 @@ std::string joined(auto const& names)
     return text;
 }
 
+// "; set the option in [tool-deps.<library>] options" for a program whose condition tests one, else nothing.
+std::string option_hint(condition const& c, std::string const& library)
+{
+    std::string const* const option = tested_option(c);
+    return option ? "; set the option " + in_quotes(*option) + " in [tool-deps." + library + "] options" : std::string{};
+}
+
 // Continuation lines of a multi-line message, indented under its first line.
 std::string indented(std::string_view text, std::string_view indent)
 {
@@ -1200,10 +1207,23 @@ private:
                 recipe const& r = *p.chosen.recipe;
                 if (name == root) {
                     for (std::string const& program : req.programs) {
-                        if (std::ranges::find(r.programs, program) != r.programs.end()) continue;
-                        error(spec.graph_label(g) + req.requester + " takes the program " + in_quotes(program) + " from " + solver::display(n)
-                            + ", which builds " + (r.programs.empty() ? std::string{"none"} : joined(r.programs)) + " ([tool] programs, recipe-toml.md 13)");
-                        ok = false;
+                        tool_program const* const declared = r.find_program(program);
+                        std::string const takes = req.requester + " takes the program " + in_quotes(program) + " from " + solver::display(n) + ", which builds ";
+                        if (!declared) {
+                            error(spec.graph_label(g) + takes + (r.programs.empty() ? std::string{"none"} : joined(r.program_names()))
+                                + " ([tool] programs, recipe-toml.md 13)");
+                            ok = false;
+                            continue;
+                        }
+                        if (!declared->when) continue;
+                        // with the options the tool has in each configuration (recipe-toml.md 3.1)
+                        for (std::size_t c = 0; c < ng.configs.size(); ++c) {
+                            if (ng.configs[c].platforms.empty() || condition_holds(*declared->when, ng.configs[c].merged, spec.graphs[g].target, "")) continue;
+                            error(spec.labels[c] + spec.graph_label(g) + takes + "it only when " + condition_text(*declared->when)
+                                + option_hint(*declared->when, name));
+                            ok = false;
+                            break;
+                        }
                     }
                 }
                 // its own tool dependencies, in the tool graphs of its system: rooted at the first, each library goes into its own
@@ -1641,10 +1661,34 @@ std::optional<resolution> resolve(manifest const& m, std::span<target_info const
                 continue;
             }
             for (std::string const& program : *d->deliver) {
-                if (std::ranges::find(r.programs, program) != r.programs.end() || !reported.insert(program).second) continue;
+                if (r.find_program(program) || !reported.insert(program).second) continue;
                 diags.error(d->where, what + " names " + in_quotes(program) + ", which " + recipe_text + " does not build; its programs: "
-                    + joined(r.programs));
+                    + joined(r.program_names()));
                 delivered_ok = false;
+            }
+            // those named, or with `true` one at least, are built with the options the tool has in each configuration
+            for (std::size_t c = 0; c < p.configurations.size(); ++c) {
+                package_configuration const& pc = p.configurations[c];
+                if (pc.platforms.empty()) continue;
+                std::vector<std::string> const built = programs_on(r, pc.options, p.target);
+                for (std::string const& program : *d->deliver) {
+                    tool_program const* const declared = r.find_program(program);
+                    if (!declared || std::ranges::find(built, program) != built.end()) continue;
+                    delivered_ok = false;
+                    if (!reported.insert(program).second) continue;
+                    diags.error(d->where, target.labels[c] + what + " names " + in_quotes(program) + ", which " + recipe_text + " builds only when "
+                        + condition_text(*declared->when) + option_hint(*declared->when, p.library));
+                }
+                if (d->deliver->empty() && built.empty()) {
+                    delivered_ok = false;
+                    if (!reported.insert("").second) continue;
+                    std::string conditions;
+                    for (tool_program const& program : r.programs) {
+                        conditions += (conditions.empty() ? "" : ", ") + in_quotes(program.program) + " when " + condition_text(*program.when);
+                    }
+                    diags.error(d->where, target.labels[c] + what + ": " + recipe_text + " builds no program with these options; it builds " + conditions
+                        + " ([tool-deps." + p.library + "] options)");
+                }
             }
         }
     }

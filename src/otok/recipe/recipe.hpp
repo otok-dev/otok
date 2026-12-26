@@ -156,6 +156,13 @@ struct product_link
     std::optional<condition> when;               // options and `os` only
 };
 
+// An entry of `[tool] programs` (recipe-toml.md 3.1): a program the tool slices build, for the targets and options of `when`.
+struct tool_program
+{
+    std::string program;
+    std::optional<condition> when;               // options and `os` only
+};
+
 struct product
 {
     std::string name;
@@ -245,7 +252,7 @@ struct recipe
     bool delivers_sources = false;
     std::vector<toolchain_requirement> toolchains;
     std::vector<std::string> unused_programs;    // `[toolchains] <name> = false`: programs the build does not use, which it finds none of (13)
-    std::vector<std::string> programs;           // `[tool] programs` (recipe-toml.md 3.1); empty: not a tool recipe
+    std::vector<tool_program> programs;          // `[tool] programs` (recipe-toml.md 3.1); empty: not a tool recipe
     std::vector<product_link> tool_link_libraries;   // `[tool] link.libraries`: the system libraries the programs load
     std::vector<product_link> tree_link_libraries;   // `[tree] link.libraries`: those the binaries of a tree load (recipe-toml.md 3.2)
     // `[system]` (recipe-toml.md 3.3): the pkg-config modules of the build machine the build takes (`library` the module's
@@ -256,6 +263,9 @@ struct recipe
     std::map<std::string, toml::table, std::less<>> publish_targets;   // `[publish.<target>]`, as written
 
     option_schema const* find_option(std::string_view option) const noexcept;
+    tool_program const* find_program(std::string_view program) const noexcept;
+    // The names of `[tool] programs`, whatever their conditions.
+    std::vector<std::string> program_names() const;
     // The product and those it holds through `depends`, transitively.
     std::vector<product const*> held_products(product const& p) const;
     // Two products of which a consumer links one (recipe-toml.md 11.2): together they hold two products of one group.

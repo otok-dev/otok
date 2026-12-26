@@ -27,6 +27,7 @@
 #include "otok/publish/publish.hpp"
 #include "otok/recipe/recipe.hpp"
 #include "otok/resolver/locking.hpp"
+#include "otok/resolver/options.hpp"
 
 namespace otok {
 
@@ -341,11 +342,14 @@ void checker::check_toolchain_recipes(recipe const& r, std::string const& label)
         // an entry that cannot be read is reported as its own file
         auto entries = index_->entries(*t.default_recipe);
         bool const found = entries && std::ranges::any_of(**entries, [&](index_entry const& e) {
-            return std::ranges::find(e.projection.programs, t.name) != e.projection.programs.end();
+            // with its default options: a toolchain cannot ask its recipe for others (recipe-toml.md 13.1)
+            auto const target = publish_target(e.projection, s_.targets);
+            auto const built = programs_on(e.projection, default_options(e.projection), target ? std::string_view{(*target)->name} : std::string_view{});
+            return std::ranges::find(built, t.name) != built.end();
         });
         if (!found) {
             error(label + ": the toolchain " + in_quotes(t.name) + " has the 'default-recipe' " + in_quotes(t.default_recipe->str())
-                + ", which has no entry of a tool recipe building " + in_quotes(t.name) + " in the index (recipe-toml.md 13.1)");
+                + ", which has no entry of a tool recipe building " + in_quotes(t.name) + " with its default options in the index (recipe-toml.md 13.1)");
         }
     }
 }

@@ -31,6 +31,7 @@
 #include "otok/core/sandbox.hpp"
 #include "otok/fetch/git.hpp"
 #include "otok/fetch/http.hpp"
+#include "otok/index/index.hpp"
 #include "otok/packager/packager.hpp"
 #include "otok/target/linux/linux_target.hpp"
 #include "otok/target/windows/windows_target.hpp"
@@ -3283,6 +3284,126 @@ TEST_F(builder_test, toolchains_that_are_scripts_run_under_their_interpreter)
     EXPECT_NE(err.str().find("the program 'meson' runs under 'perl', which is not a toolchain of this build"), std::string::npos) << err.str();
 }
 
+// recipe-toml.md 3.1, docs/PLAN.md decision 188: the programs of a tool package are those whose condition holds
+TEST_F(builder_test, programs_with_conditions)
+{
+    // a library that is a tool too, a tool dependency of b that takes no program of it
+    std::string const option = "[options.angel]\ntype = \"bool\"\ndefault = false\ndoc = \"d\"\n";
+    auto const ninja = [&](std::string const& returned, std::string const& programs) {
+        write_recipe("ninja", "1.13.1",
+            "function build(slice, options)\n    otok.write(slice.prefix .. '/lib/libninja.a', '!<arch>\\n')\n"
+            "    otok.write(slice.prefix .. '/bin/p.exe', 'p')\n    local p = slice.prefix .. '/bin/p.exe'\n"
+            "    return { libraries = { ninja = slice.prefix .. '/lib/libninja.a' }, headers = slice.prefix, programs = " + returned + " }\nend\n",
+            option + "[tool]\nprograms = " + programs + "\n");
+    };
+    write_recipe("b", "2.0", build_lua("b"), options_of_b + "[tool-deps.ninja]\nversion = \">= 1\"\ndefault-recipe = \"p/ninja\"\n");
+    std::string const tool = manifest + "[tool-deps.ninja]\nrecipe = { path = \"recipes/ninja\" }\n";
+    std::string const conditional = "[{ program = \"angel\", when = { option = \"angel\" } }]";
+
+    // the option off: nothing to return, and the program refused
+    project.write("otok.toml", tool);
+    ninja("{}", conditional);
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    EXPECT_NE(err.str().find("building tool ninja 1.13.1"), std::string::npos) << err.str();
+    ninja("{ angel = p }", conditional);
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("build returned the program 'angel', which [tool] programs has only when option angel"), std::string::npos) << err.str();
+
+    // one without a condition beside it is still required
+    ninja("{}", "[\"gen\", { program = \"angel\", when = { option = \"angel\" } }]");
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("build returned no program 'gen' of [tool] programs"), std::string::npos) << err.str();
+
+    // on: required
+    project.write("otok.toml", tool + "options = { angel = true }\n");
+    ninja("{ angel = options.angel and p or nil }", conditional);
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    ninja("{}", conditional);
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("build returned no program 'angel' of [tool] programs"), std::string::npos) << err.str();
+
+    // delivered with `true`: the programs that hold alone
+    project.write("otok.toml", tool + "deliver = true\n");
+    ninja("{ gen = p }", "[\"gen\", { program = \"angel\", when = { option = \"angel\" } }]");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+    std::string const delivered = read_file(project.path() / "Otok" / "tools" / "otok-tools.toml").value_or("?");
+    EXPECT_NE(delivered.find("[programs.\"ninja\"]\n\"gen\" = "), std::string::npos) << delivered;
+    EXPECT_EQ(delivered.find("angel"), std::string::npos) << delivered;
+}
+
+// a tool recipe of programs only, none of which holds: an empty package, refused before anything is built
+TEST_F(builder_test, a_tool_recipe_needs_a_program_that_holds)
+{
+    project.write("recipes/ninja/recipe.toml",
+        "[recipe]\napi = 1\nlibrary = \"ninja\"\nname = \"ninja\"\nversion = \"1.13.1\"\nrevision = 1\nlicense = \"MIT\"\nlicense-files = [\"LICENSE\"]\n"
+        "description = \"Test.\"\n[source]\nurl = \"" + urls["ninja"] + "\"\nsha256 = \"" + hashes["ninja"] + "\"\n"
+        "[platforms]\nsupported = [\"native\"]\nbuild-on = [\"*/cc\"]\n[options.angel]\ntype = \"bool\"\ndefault = false\ndoc = \"d\"\n"
+        "[tool]\nprograms = [{ program = \"angel\", when = { option = \"angel\" } }]\n");
+    project.write("recipes/ninja/build.lua", "function build(slice)\n    otok.write(slice.prefix .. '/bin/a.exe', 'a')\n"
+        "    return { programs = { angel = slice.prefix .. '/bin/a.exe' } }\nend\n");
+    std::string const project_text = "[otok]\nformat = 1\n[native]\nplatforms = [\"native\"]\n[tool-deps.ninja]\nrecipe = { path = \"recipes/ninja\" }\n";
+    tool_roots = true;
+    project.write("otok.toml", project_text);
+    EXPECT_EQ(run({"install"}), 1);
+    EXPECT_NE(err.str().find("the tool ninja 1.13.1 builds no program with these options, and its recipe has no products: it builds 'angel' when option "
+        "angel ([tool-deps.ninja] options)"), std::string::npos) << err.str();
+    EXPECT_EQ(err.str().find("building tool"), std::string::npos) << err.str();
+    project.write("otok.toml", project_text + "options = { angel = true }\n");
+    ASSERT_EQ(run({"install"}), 0) << err.str();
+}
+
+// otok publish of a tool recipe whose check turns on the program with a condition (recipe-toml.md 14)
+TEST_F(builder_test, publishes_a_program_with_a_condition)
+{
+    auto git = find_git(current_environment());
+    if (!git) GTEST_SKIP() << "git is not in PATH";
+    auto const git_in = [&](std::filesystem::path const& dir, std::vector<std::string> args) {
+        std::vector<std::string> full{"-c", "user.name=otok test", "-c", "user.email=test@otok.invalid", "-c", "core.autocrlf=false"};
+        full.insert(full.end(), args.begin(), args.end());
+        auto done = run_git(*git, full, dir, upstream.path() / "setup.log", true);
+        EXPECT_TRUE(done.has_value()) << (done ? "" : done.error().message);
+    };
+    std::string const programs = "programs = [\"ninja\", { program = \"angel\", when = { option = \"angel\" } }]\n";
+    project.write("recipes/ninja/recipe.toml",
+        "[recipe]\napi = 1\nlibrary = \"ninja\"\nname = \"ninja\"\nversion = \"1.13.1\"\nrevision = 1\nlicense = \"MIT\"\nlicense-files = [\"LICENSE\"]\n"
+        "description = \"Test.\"\n[source]\nurl = \"" + urls["ninja"] + "\"\nsha256 = \"" + hashes["ninja"] + "\"\n"
+        "[platforms]\nsupported = [\"native\"]\nbuild-on = [\"" + machine_environment("").system + "/cc\"]\n[options.angel]\ntype = \"bool\"\ndefault = false\ndoc = \"d\"\n"
+        "[tool]\n" + programs + "[[publish.check]]\noptions = { angel = true }\n");
+    auto const build = [&](std::string const& angel) {
+        project.write("recipes/ninja/build.lua", "function build(slice, options)\n    local p = slice.prefix .. '/bin/p.exe'\n    otok.write(p, 'p')\n"
+            "    return { programs = { ninja = p, angel = " + angel + " } }\nend\n");
+        git_in(project.path(), {"add", "."});
+        git_in(project.path(), {"commit", "-q", "-m", "recipe"});
+    };
+    git_in(project.path(), {"init", "-q"});
+    git_in(project.path(), {"remote", "add", "origin", file_url(project.path())});
+    upstream.write("index/index.toml", "format = 1\n");
+    std::filesystem::path const index = upstream.path() / "index";
+    git_in(index, {"init", "-q"});
+    git_in(index, {"config", "user.name", "otok test"});
+    git_in(index, {"config", "user.email", "test@otok.invalid"});
+    git_in(index, {"add", "."});
+    git_in(index, {"commit", "-q", "-m", "index"});
+    std::vector<std::string> const publish{"publish", "--index", path_to_utf8(index), "--publisher", "p", "--no-push", "recipes/ninja"};
+
+    // a script that forgets the program: found by the check
+    build("nil");
+    EXPECT_EQ(run(publish), 1);
+    EXPECT_NE(err.str().find("build returned no program 'angel' of [tool] programs"), std::string::npos) << err.str();
+    build("options.angel and p or nil");
+    ASSERT_EQ(run(publish), 0) << err.str();
+    EXPECT_NE(out.str().find("with {angel = true}"), std::string::npos) << out.str();
+    // the condition is in the entry
+    diagnostics d;
+    std::string const entry = read_file(index / "recipes" / "p" / "ninja" / "native" / "1.13.1-r1.toml").value_or("");
+    target_info const* const native[] = {&test::native_info()};
+    auto const e = parse_index_entry(entry, "entry", native, d);
+    ASSERT_TRUE(e.has_value()) << entry;
+    ASSERT_EQ(e->projection.programs.size(), 2u);
+    ASSERT_TRUE(e->projection.programs[1].when.has_value()) << entry;
+    EXPECT_EQ(e->projection.programs[1].when->option, "angel");
+}
+
 TEST_F(builder_test, a_tool_recipe_without_products_is_no_dependency)
 {
     project.write("recipes/ninja/recipe.toml",
@@ -3551,7 +3672,7 @@ TEST_F(builder_test, publishes_what_it_built)
     EXPECT_EQ(recipe_a["source"]["path"], "recipes/a");
     recipe_a.erase("source");
     EXPECT_EQ(recipe_a, nlohmann::json::parse(R"({"event": "recipe", "recipe": "p/a", "library": "a", "variant": "native", "version": "1.0",
-        "revision": 1, "entry": "recipes/p/a/native/1.0-r1.toml", "published": true, "build-on": ["*/cc"], "programs": [], "working-tree": null})"));
+        "revision": 1, "entry": "recipes/p/a/native/1.0-r1.toml", "published": true, "build-on": ["*/cc"], "programs": [], "program-conditions": {}, "working-tree": null})"));
     EXPECT_EQ(list[4], nlohmann::json::parse(R"({"event": "publication", "state": "published-already", "entries": [],
         "published": ["recipes/p/a/native/1.0-r1.toml", "recipes/p/b/native/2.0-r1.toml"], "pull-request": null, "registered": null})"));
 

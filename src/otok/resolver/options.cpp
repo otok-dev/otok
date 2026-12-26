@@ -186,6 +186,52 @@ std::vector<std::string> link_on(product const& prod, merged_options const& opti
     return out;
 }
 
+std::vector<std::string> programs_on(recipe const& r, merged_options const& options, std::string_view os)
+{
+    std::vector<std::string> out;
+    for (tool_program const& p : r.programs) {
+        if (!p.when || condition_holds(*p.when, options, os, "")) out.push_back(p.program);
+    }
+    return out;
+}
+
+merged_options default_options(recipe const& r)
+{
+    merged_options out;
+    for (option_schema const& o : r.options) {
+        if (auto value = merge_option(r.library, o, {})) out.emplace(o.name, std::move(*value));
+    }
+    return out;
+}
+
+std::string condition_text(condition const& c)
+{
+    std::string text;
+    auto const add = [&](std::string const& part) { text += (text.empty() ? "" : ", ") + part; };
+    if (c.option) {
+        if (c.has) add("option " + *c.option + " has " + *c.has);
+        else if (c.is) add("option " + *c.option + " is " + format_option_value(*c.is));
+        else add("option " + *c.option);
+    }
+    auto const names = [](std::vector<std::string> const& list) {
+        std::string joined;
+        for (std::string const& n : list) joined += (joined.empty() ? "" : "|") + n;
+        return joined;
+    };
+    if (c.os) add("os " + names(*c.os));
+    if (c.platform) add("platform " + names(*c.platform));
+    if (c.host) add("host " + names(*c.host));
+    if (c.arch) add("arch " + names(*c.arch));
+    if (c.linkage) add("linkage " + *c.linkage);
+    if (c.environment) {
+        std::vector<std::string> environments;
+        for (build_environment const& e : *c.environment) environments.push_back(e.text());
+        add("environment " + names(environments));
+    }
+    if (c.negated) add("not (" + condition_text(*c.negated) + ")");
+    return text;
+}
+
 std::string const* tested_option(condition const& c) noexcept
 {
     if (c.option) return &*c.option;

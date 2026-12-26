@@ -426,7 +426,8 @@ pull request (`refused`) unless:
   of its `recipe.toml` equals the entry (3); the tree respects the recipe limits (`recipe-toml.md` 15)
   and what publication requires; every toolchain of `[toolchains]` has a `default-recipe`
   (`recipe-toml.md` 13) naming a recipe of the index, the pull request included, with an entry of a tool recipe
-  whose `[tool] programs` names it (`recipe-toml.md` 3.1, 13.1); `recipe-source`, `source`,
+  whose `[tool] programs` names it (`recipe-toml.md` 3.1, 13.1), its condition holding with that recipe's default
+  options, since a toolchain asks for none; `recipe-source`, `source`,
   resources and mirrors are `https`; `source` and resources download and match their hashes; the entry has no
   `published`, which the workflow writes as it merges it (3, below); archives with `verify-against` are compared with
   their git tree, and the differences are listed in the report without failing it (`recipe-toml.md` 4);

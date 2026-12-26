@@ -926,6 +926,50 @@ TEST(resolver, delivers_the_tool_of_a_library)
     EXPECT_EQ(tool->delivered_tools.at("pb"), "pb@2.0");
 }
 
+// recipe-toml.md 3.1, otok-toml.md 7.1, docs/PLAN.md decision 188: a program its condition leaves out is not delivered
+TEST(resolver, delivers_the_programs_whose_conditions_hold)
+{
+    target_info const* const native[] = {&test::native_info()};
+    std::string const option = "[options.angel]\ntype = \"bool\"\ndefault = false\ndoc = \"d\"\n";
+    std::string const angel = "{ program = \"angel\", when = { option = \"angel\" } }";
+    memory_provider p;
+    p.add({.library = "sonia", .version = "1.0", .extra = option + "[tool]\nprograms = [" + angel + "]\n", .platforms = "\"native\""});
+    p.add({.library = "mixed", .version = "1.0", .extra = option + "[tool]\nprograms = [\"gen\", " + angel + "]\n", .platforms = "\"native\""});
+    auto const resolve_with = [&](std::string const& deps) {
+        diagnostics d;
+        auto m = parse_manifest("[otok]\nformat = 1\n[native]\n" + deps, "otok.toml", native, {}, d);
+        EXPECT_TRUE(m) << messages(d);
+        std::optional<resolution> r;
+        if (m) r = resolve(*m, native, p, {}, d);
+        return std::pair{std::move(r), messages(d)};
+    };
+    auto const tool = [](std::string const& library, std::string const& deliver, bool on) {
+        return "[tool-deps." + library + "]\nrecipe = \"p/" + library + "\"\nversion = \"1.0\"\ndeliver = " + deliver + "\n"
+            + (on ? "options = { angel = true }\n" : "");
+    };
+    for (char const* library : {"sonia", "mixed"}) {
+        for (char const* deliver : {"true", "[\"angel\"]"}) {
+            auto const [on, text] = resolve_with(tool(library, deliver, true));
+            EXPECT_TRUE(on) << library << " " << deliver << "\n" << text;
+        }
+        auto const [named, text] = resolve_with(tool(library, "[\"angel\"]", false));
+        EXPECT_FALSE(named);
+        EXPECT_NE(text.find("'deliver' in tool-deps." + std::string{library} + " names 'angel', which the recipe of '" + library + "' 1.0 (native) builds only when "
+            "option angel; set the option 'angel' in [tool-deps." + library + "] options"), std::string::npos) << text;
+    }
+    // `true`: those whose condition holds, one at least
+    auto const [some, some_text] = resolve_with(tool("mixed", "true", false));
+    EXPECT_TRUE(some) << some_text;
+    auto const [none, none_text] = resolve_with(tool("sonia", "true", false));
+    EXPECT_FALSE(none);
+    EXPECT_NE(none_text.find("'deliver' in tool-deps.sonia: the recipe of 'sonia' 1.0 (native) builds no program with these options; it builds "
+        "'angel' when option angel ([tool-deps.sonia] options)"), std::string::npos) << none_text;
+    // in a profile alone
+    auto const [profile, profile_text] = resolve_with(tool("sonia", "true", true) + "[profile.ci.tool-deps.sonia.options]\nangel = false\n");
+    EXPECT_FALSE(profile);
+    EXPECT_NE(profile_text.find("in profile 'ci': 'deliver' in tool-deps.sonia"), std::string::npos) << profile_text;
+}
+
 TEST(resolver, architectures_stay_within_the_recipe)
 {
     memory_provider p;
@@ -1436,6 +1480,28 @@ TEST(resolver, toolchains_are_programs_of_the_recipes_they_name)
     ASSERT_FALSE(o.r);
     EXPECT_NE(o.text().find("p/b 1.0 takes the program 'flathash' from p/flatbuffers 25.1, which builds 'flatc' ([tool] programs"),
         std::string::npos) << o.text();
+}
+
+// recipe-toml.md 13.1, 13.2, docs/PLAN.md decision 188: a toolchain whose program the options of its recipe leave out
+TEST(resolver, toolchains_need_the_conditions_of_their_programs)
+{
+    memory_provider p;
+    p.add({.library = "sonia", .version = "1.0", .extra = "[options.angel]\ntype = \"bool\"\ndefault = false\ndoc = \"d\"\n"
+        "[tool]\nprograms = [\"gen\", { program = \"angel\", when = { option = \"angel\" } }]\n"});
+    p.add({.library = "a", .version = "1.0", .extra = "[toolchains]\nangel = { default-recipe = \"p/sonia\" }\n"});
+    p.add({.library = "b", .version = "1.0", .extra = recipe_dep("sonia", ">= 1", "toolchains = [\"angel\"]\n")});
+    p.add({.library = "c", .version = "1.0", .extra = "[toolchains]\ngen = { default-recipe = \"p/sonia\" }\n"});
+    std::string const on = "[tool-deps.sonia]\nrecipe = \"p/sonia\"\nversion = \"1.0\"\noptions = { angel = true }\n";
+    for (std::string const library : {"a", "b"}) {
+        auto o = run(p, dep(library, "1.0"));
+        ASSERT_FALSE(o.r) << library;
+        EXPECT_NE(o.text().find("p/" + library + " 1.0 takes the program 'angel' from p/sonia 1.0, which builds it only when option angel; set the option "
+            "'angel' in [tool-deps.sonia] options"), std::string::npos) << o.text();
+        o = run(p, dep(library, "1.0") + on);
+        EXPECT_TRUE(o.r) << o.text();
+    }
+    auto o = run(p, dep("c", "1.0"));
+    EXPECT_TRUE(o.r) << o.text();
 }
 
 // recipe-toml.md 13.2: programs of a dependency, of its recipe and version

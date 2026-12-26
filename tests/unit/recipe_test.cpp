@@ -915,7 +915,7 @@ TEST(recipe, reads_trees)
     // a tool too
     auto tool = with("consumer = \"tree\"\n", "[tool]\nprograms = [\"moc\"]\n");
     ASSERT_TRUE(tool.r.has_value()) << messages(tool.diags);
-    EXPECT_EQ(tool.r->programs, std::vector<std::string>{"moc"});
+    EXPECT_EQ(tool.r->program_names(), std::vector<std::string>{"moc"});
 
     // what the binaries of the tree load of the system
     auto linked = with("consumer = \"tree\"\n", "[tree]\nlink = { libraries = [\"xcb\", { library = \"GL\", when = { os = [\"windows\"] } }] }\n");
@@ -1147,7 +1147,7 @@ TEST(recipe, reads_a_tool_recipe)
     // recipe-toml.md 3.1: programs, and no products needed
     auto p = parse(head_text + source_text + platforms_text + "[tool]\nprograms = [\"ninja\", \"ninja-gen\"]\n");
     ASSERT_TRUE(p.r.has_value()) << messages(p.diags);
-    EXPECT_EQ(p.r->programs, (std::vector<std::string>{"ninja", "ninja-gen"}));
+    EXPECT_EQ(p.r->program_names(), (std::vector<std::string>{"ninja", "ninja-gen"}));
     EXPECT_TRUE(p.r->products.empty());
     EXPECT_TRUE(parse_with("[tool]\nprograms = [\"cmake\"]\n").r.has_value());  // a library that is also a tool
 }
@@ -1159,6 +1159,36 @@ TEST(recipe, checks_a_tool_recipe)
     EXPECT_TRUE(tool("programs = [\"Ninja\"]\n").reports("'Ninja' in 'programs' in tool is not a valid program name"));
     EXPECT_TRUE(tool("programs = [\"a\", \"a\"]\n").reports("program 'a' is named twice"));
     EXPECT_TRUE(tool("").reports("missing required key 'programs' in tool"));
+}
+
+// recipe-toml.md 3.1: programs built only where their condition holds (docs/PLAN.md decision 188)
+TEST(recipe, reads_the_conditions_of_programs)
+{
+    std::string const option = "[options.angel]\ntype = \"bool\"\ndefault = false\ndoc = \"Angel.\"\n";
+    auto const tool = [&](std::string const& programs) {
+        return parse(head_text + source_text + platforms_text + option + "[tool]\nprograms = " + programs + "\n");
+    };
+    auto ok = tool("[\"gen\", { program = \"angel\", when = { option = \"angel\", os = [\"linux\"] } }, { program = \"plain\" }]");
+    ASSERT_TRUE(ok.r.has_value()) << messages(ok.diags);
+    EXPECT_EQ(ok.r->program_names(), (std::vector<std::string>{"gen", "angel", "plain"}));
+    EXPECT_FALSE(ok.r->programs[0].when.has_value());
+    ASSERT_TRUE(ok.r->programs[1].when.has_value());
+    EXPECT_EQ(ok.r->programs[1].when->option, "angel");
+    EXPECT_EQ(ok.r->programs[1].when->os, (std::vector<std::string>{"linux"}));
+    EXPECT_FALSE(ok.r->programs[2].when.has_value());
+    EXPECT_EQ(ok.r->find_program("other"), nullptr);
+    // conditional ones alone
+    EXPECT_TRUE(tool("[{ program = \"angel\", when = { not = { option = \"angel\" } } }]").r.has_value());
+
+    // one name twice, whatever the conditions
+    EXPECT_TRUE(tool("[\"angel\", { program = \"angel\", when = { option = \"angel\" } }]").reports("program 'angel' is named twice in 'programs' in tool"));
+    EXPECT_TRUE(tool("[{ program = \"Angel\" }]").reports("'Angel' in 'programs' in tool is not a valid program name"));
+    EXPECT_TRUE(tool("[{ when = { option = \"angel\" } }]").reports("missing required key 'program' in tool.programs[1]"));
+    EXPECT_TRUE(tool("[{ program = \"angel\", path = \"x\" }]").reports("unknown key 'path' in tool.programs[1]"));
+    EXPECT_TRUE(tool("[{ program = \"angel\", when = { platform = [\"ios\"] } }]").reports("may only test options and 'os' here"));
+    EXPECT_TRUE(tool("[{ program = \"angel\", when = { option = \"none\" } }]").reports("tests 'none', which is not an option of this recipe"));
+    EXPECT_TRUE(tool("\"angel\"").reports("'programs' in tool must be an array of strings or { program, when } tables"));
+    EXPECT_TRUE(tool("[1]").reports("'programs' in tool must be an array of strings or { program, when } tables"));
 }
 
 // recipe-toml.md 3.1: the system libraries a tool's programs load (libcrypt of nginx's auth_basic)

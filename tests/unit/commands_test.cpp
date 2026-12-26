@@ -1537,7 +1537,7 @@ TEST_F(commands, info_shows_the_variants)
     upstream.write("recipes/c/apple/PrivacyInfo.xcprivacy", privacy_manifest);
     std::string native = variant(recipe_of("c", "1.0", "[options.level]\ntype = \"int\"\ndefault = 1\ndoc = \"d\"\n"
         "[options.parts]\ntype = \"list\"\nvalues = [\"alpha\", \"beta\", \"gamma\", \"delta\", \"epsilon\"]\ndefault = []\ndoc = \"d\"\n"
-        "[tool]\nprograms = [\"cgen\", \"cdump\"]\n"), "native");
+        "[tool]\nprograms = [\"cgen\", { program = \"cdump\", when = { not = { option = \"level\", is = 1 } } }]\n"), "native");
     std::string const apple_platforms = "supported = [\"ios\", \"iossim\", \"macosx\"]\nbuild-on = [\"macos/xcode\"]\n";
     native.replace(native.find(apple_platforms), apple_platforms.size(), "supported = [\"native\"]\nbuild-on = [\"*/cc\"]\n");
     upstream.write("recipes/c/native/recipe.toml", native);
@@ -1559,13 +1559,21 @@ TEST_F(commands, info_shows_the_variants)
         "variants of 1.0:\n"
         "  apple   (r1)  ios, iossim, macosx  macos/xcode  c/apple\n"
         "  native  (r1)  native               */cc         c/native\n"
-        "programs of 1.0 (native):\n  cgen, cdump\n"
+        "programs of 1.0 (native):\n  cgen, cdump (when not (option level is 1))\n"
         "options of 1.0 (apple):\n  level   int   default 1\n  shared  bool  default false\n"
         // the values of an option last, padding no other line
         "options of 1.0 (native):\n  level  int   default 1\n  parts  list  default []  of alpha|beta|gamma|delta|epsilon\n"
         "dependencies of 1.0 (apple):\n  b  >= 1  p/b\n"
         "recipe source: " + commit);
     EXPECT_TRUE(commit.starts_with(file_url(recipes) + " ")) << commit;
+
+    // the condition of a program, through the entry of the index (cli-json.md 4.2.2)
+    ASSERT_EQ(run({"info", "p/c", "--format", "json"}), 0) << err.str();
+    nlohmann::json const listed = nlohmann::json::parse(out.str())["recipe"]["variants"];
+    ASSERT_EQ(listed.size(), 2u) << listed;
+    EXPECT_EQ(listed[0]["program-conditions"], nlohmann::json::object());
+    EXPECT_EQ(listed[1]["programs"], nlohmann::json::parse(R"(["cgen", "cdump"])"));
+    EXPECT_EQ(listed[1]["program-conditions"], nlohmann::json::parse(R"({"cdump": {"not": {"option": "level", "is": 1}}})"));
 
     // one variant: the version and revision head the sections, as before
     ASSERT_EQ(run({"info", "p/b"}), 0) << err.str();

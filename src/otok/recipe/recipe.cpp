@@ -1118,17 +1118,34 @@ void recipe_reader::tool_table(toml_table& root, recipe& r)
 {
     auto t = root.table("tool");
     if (!t) return;
-    if (auto programs = t->strings("programs", need::required)) {
-        if (programs->empty()) t->error(t->position("programs"), t->describe("programs") + " must name at least one program");
-        std::set<std::string, std::less<>> seen;
-        for (std::string const& program : *programs) {
-            if (!is_program_name(program)) {
-                t->error(t->position("programs"), in_quotes(program) + " in " + t->describe("programs") + " is not a valid program name ([a-z0-9][a-z0-9_+-]*)");
-            } else if (!seen.insert(program).second) {
-                t->error(t->position("programs"), "program " + in_quotes(program) + " is named twice in " + t->describe("programs"));
+    if (toml::node const* programs = t->node("programs", need::required)) {
+        std::string const shape = t->describe("programs") + " must be an array of strings or { program, when } tables";
+        auto const* array = programs->as_array();
+        if (!array) t->error(t->position("programs"), shape);
+        else if (array->empty()) t->error(t->position("programs"), t->describe("programs") + " must name at least one program");
+        for (std::size_t i = 0; array && i < array->size(); ++i) {
+            toml::node const& element = (*array)[i];
+            tool_program entry;
+            if (auto const* s = element.as_string()) {
+                entry.program = s->get();
+            } else if (auto const* table = element.as_table()) {
+                toml_table pt = t->nested(*table, "programs[" + std::to_string(i + 1) + "]");
+                auto name = pt.string("program", need::required);
+                if (pt.contains("when")) entry.when = when(pt, r, tests::options_and_target);
+                pt.finish();
+                if (!name) continue;
+                entry.program = std::move(*name);
+            } else {
+                t->error(t->position_of(element), shape);
+                continue;
             }
+            if (!is_program_name(entry.program)) {
+                t->error(t->position_of(element), in_quotes(entry.program) + " in " + t->describe("programs") + " is not a valid program name ([a-z0-9][a-z0-9_+-]*)");
+            } else if (r.find_program(entry.program)) {
+                t->error(t->position_of(element), "program " + in_quotes(entry.program) + " is named twice in " + t->describe("programs"));
+            }
+            r.programs.push_back(std::move(entry));
         }
-        r.programs = std::move(*programs);
     }
     // the system libraries the programs load (recipe-toml.md 3.1)
     if (auto link = t->table("link")) {
@@ -1724,6 +1741,19 @@ recipe recipe_reader::read(toml_table& root)
     return r;
 }
 
+}
+
+tool_program const* recipe::find_program(std::string_view program) const noexcept
+{
+    auto const it = std::ranges::find(programs, program, &tool_program::program);
+    return it == programs.end() ? nullptr : &*it;
+}
+
+std::vector<std::string> recipe::program_names() const
+{
+    std::vector<std::string> out;
+    for (tool_program const& p : programs) out.push_back(p.program);
+    return out;
 }
 
 option_schema const* recipe::find_option(std::string_view option) const noexcept

@@ -1579,6 +1579,17 @@ std::expected<std::vector<built_package>, std::vector<error>> builder::build_all
         if (!tool && p->chosen.recipe->products.empty() && !p->chosen.recipe->tree && !p->chosen.recipe->programs.empty()) {
             return failed(p->library + ": a tool recipe without products can only be a tool dependency (recipe-toml.md 3.1)");
         }
+        // a tool recipe without products whose conditions all fail builds nothing at all (recipe-toml.md 3.1); one with products
+        // is there as a library another tool links
+        if (tool && p->chosen.recipe->products.empty() && !p->chosen.recipe->tree && !p->chosen.recipe->programs.empty()
+            && programs_on(*p->chosen.recipe, pc.options, p->target).empty()) {
+            std::string conditions;
+            for (tool_program const& program : p->chosen.recipe->programs) {
+                conditions += (conditions.empty() ? "'" : ", '") + program.program + "' when " + condition_text(*program.when);
+            }
+            return failed("the tool " + p->library + " " + p->chosen.recipe->version->str() + " builds no program with these options, and its recipe has no "
+                "products: it builds " + conditions + " ([tool-deps." + p->library + "] options)");
+        }
         // nothing to build: the target packages the patched source (recipe-toml.md 12.1)
         if (p->chosen.recipe->delivers_sources) {
             if (tool) return failed(p->library + ": a recipe that delivers its source cannot be a tool dependency");
@@ -3685,16 +3696,17 @@ result<built_slice> builder::build_slice(resolved_package const& p, bool tool, s
         // the programs of [tool], and only those (recipe-toml.md 3.1)
         if (!building_tools) {
             for (auto const& [name, program] : built->programs) {
-                if (std::ranges::find(rec.programs, name) == rec.programs.end()) {
-                    return failed("build returned the program '" + name + "', which [tool] programs does not name");
+                tool_program const* const declared = rec.find_program(name);
+                if (!declared) return failed("build returned the program '" + name + "', which [tool] programs does not name");
+                if (declared->when && !condition_holds(*declared->when, options, os, "")) {
+                    return failed("build returned the program '" + name + "', which [tool] programs has only when " + condition_text(*declared->when));
                 }
             }
-            
-            // all of them in the slices of a tool package; a library that is a tool too builds them there only (recipe-toml.md 13.2)
+            // all whose condition holds in the slices of a tool package; a library that is a tool too builds them there only
+            // (recipe-toml.md 3.1, 13.2)
             if (tool) {
-                for (std::string const &name : rec.programs) {
-                    if (!built->programs.contains(name))
-                        return failed("build returned no program '" + name + "' of [tool] programs");
+                for (std::string const& name : programs_on(rec, options, os)) {
+                    if (!built->programs.contains(name)) return failed("build returned no program '" + name + "' of [tool] programs");
                 }
             }
 

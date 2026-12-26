@@ -328,12 +328,27 @@ TEST_F(index_check, needs_the_recipes_of_toolchains_in_the_index)
     index_check_report r = check();
     EXPECT_EQ(r.verdict, index_verdict::refused);
     EXPECT_NE(all(r).find("p/c 1.0-r1 (native): the toolchain 'ninja' has the 'default-recipe' 'p/ninja', which has no entry of a tool recipe "
-        "building 'ninja' in the index (recipe-toml.md 13.1)"), std::string::npos) << all(r);
+        "building 'ninja' with its default options in the index (recipe-toml.md 13.1)"), std::string::npos) << all(r);
 
     propose({{"recipes/p/c/native/1.0-r1.toml", entry_of("c")}, {"libraries/c.toml", "scheme = \"dotted\"\n"},
         {"recipes/p/ninja/native/1.13-r1.toml", entry_of("ninja")}, {"libraries/ninja.toml", "scheme = \"dotted\"\n"}});
     r = check();
     EXPECT_EQ(r.verdict, index_verdict::automatic) << all(r);
+
+    // a program its default options leave out, which a toolchain cannot ask for (recipe-toml.md 3.1); one they build
+    std::string const plain = read_file(dir.path() / "recipes/ninja/recipe.toml").value_or("");
+    for (bool const on : {false, true}) {
+        dir.write("recipes/ninja/recipe.toml", replace_in(plain, "[tool]\nprograms = [\"ninja\"]\n",
+            "[options.build]\ntype = \"bool\"\ndefault = " + std::string{on ? "true" : "false"} + "\ndoc = \"d\"\n"
+            "[tool]\nprograms = [{ program = \"ninja\", when = { option = \"build\" } }]\n"));
+        run(dir.path() / "recipes", {"commit", "-q", "-a", "-m", "condition"});
+        recipes_commit = run(dir.path() / "recipes", {"rev-parse", "HEAD"});
+        propose({{"recipes/p/c/native/1.0-r1.toml", entry_of("c")}, {"libraries/c.toml", "scheme = \"dotted\"\n"},
+            {"recipes/p/ninja/native/1.13-r1.toml", entry_of("ninja")}, {"libraries/ninja.toml", "scheme = \"dotted\"\n"}});
+        r = check();
+        EXPECT_EQ(r.verdict, on ? index_verdict::automatic : index_verdict::refused) << all(r);
+        EXPECT_EQ(all(r).find("building 'ninja' with its default options") == std::string::npos, on) << all(r);
+    }
 }
 
 TEST_F(index_check, keeps_entries_and_generated_files)

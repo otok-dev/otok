@@ -140,8 +140,20 @@ programs = ["ninja"]
 
 | Key | Type | Meaning |
 |---|---|---|
-| `programs` | array of program names, `[a-z0-9][a-z0-9_+-]{0,63}`, non-empty, without repeats | — (required). The programs `build` returns (`build-lua-api.md` 8). Every program a toolchain takes from the recipe (13.1, 13.2) is listed. A program may be a script run by a toolchain of the recipe (Meson by `python`).  |
+| `programs` | array of program names, `[a-z0-9][a-z0-9_+-]{0,63}`, or `{ program, when }` tables, non-empty, without repeats (a name twice is one, whatever the conditions) | — (required). The programs `build` returns (`build-lua-api.md` 8), `when` with `option` and `os` conditions (9.1): a program whose condition does not hold is not built. Every program a toolchain takes from the recipe (13.1, 13.2) is listed. A program may be a script run by a toolchain of the recipe (Meson by `python`).  |
 | `link` | table with `libraries` only | The system libraries the programs load, as `link.libraries` of a product (11): an array of strings or `{ library, when }` tables, `when` with `option` and `os` conditions (9.1). Not the C++ standard library, which the target allows anyway. They pass the check of what programs load (`build-lua-api.md` 8): `crypt` allows `libcrypt.so.1`, which on Linux is libxcrypt's and not the C library's. For an interface of the system the program must use as the machine has it (`crypt` of the hashes of `/etc/shadow`, `pam`, `systemd`), not for a library a recipe builds (`z`, `ssl`): a library named here comes from the machines that build and run the program, in versions no lock records. |
+
+A program few users need has a condition, so that a tool that only links the library does not build it:
+
+```toml
+[tool]
+programs = [{ program = "angel", when = { option = "angel" } }]
+```
+
+The conditions are evaluated with the options the tool package gets. Those of all programs may fail when the recipe has
+products or is a tree (the package is there as a library another tool links); a recipe without either would build
+nothing, which is an error. A program its condition leaves out is neither delivered (`otok-toml.md` 7.1) nor a toolchain
+(13.1, 13.2): asking for it fails resolution, naming the condition.
 
 A tool recipe needs no `[[product]]`. Without products it can be a tool dependency only: a recipe or a project that
 has it as a dependency fails to resolve. A project may deliver it to its own build (`deliver` in `[tool-deps]`, or in `[deps]` for a library that is also a tool, `otok-toml.md` 7.1). It may have products too, for a library that is also a tool. `otok publish`
@@ -829,7 +841,7 @@ A toolchain with `default-recipe` is also a tool dependency (10) of the recipe o
 (`apotocki/flatbuffers` builds `flatbuffers`), with the toolchain's `version` (any without it) and `when`.
 It is resolved for this recipe alone and locked (`[[tool-package]]`, `otok-lock.md` 5.7) as any tool dependency, so
 the project chooses another recipe or version for that library in `[tool-deps.<library>]` (`otok-toml.md` 7). The
-recipe chosen is a tool recipe (3.1) whose `programs` list the key; otherwise resolution fails. Several keys may name one recipe (`ctest = { default-recipe = "apotocki/cmake" }` beside
+recipe chosen is a tool recipe (3.1) whose `programs` list the key, its condition holding with the options the tool gets; otherwise resolution fails. Several keys may name one recipe (`ctest = { default-recipe = "apotocki/cmake" }` beside
 `cmake`): one tool dependency, with all their constraints. A recipe has one tool dependency on a library: a toolchain
 whose recipe builds a library the recipe also has in `[tool-deps]`, or as a dependency with `toolchains` (13.2), fails
 resolution.
@@ -854,7 +866,7 @@ toolchains = ["flatc"]
 The dependency is then also a tool dependency of the recipe on the same library, with the recipe and the version the
 dependency got in the graph (`= 23.5.26`), built for the build machine in the variant of its system (that variant's
 latest revision) (`otok-lock.md` 5.7). Each name is `slice.toolchains.<name>` where the dependency's `when` holds, as
-13.1 says otherwise; the recipe's `[tool] programs` must list it. A recipe that is a library and a tool at once
+13.1 says otherwise; the recipe's `[tool] programs` must list it, and its condition hold (3.1). A recipe that is a library and a tool at once
 builds its programs where `slice.is_tool` holds (`build-lua-api.md` 3).
 
 ## 14. `[publish]`
@@ -928,8 +940,8 @@ All of these files, and only these, are covered by `recipe-sha256` (`recipe-hash
 Before resolution: syntax, unknown keys, types; `api` known; names; version and constraints;
 `revision ≥ 1`; `linkage` non-empty without repeats; one `[source]` form; hashes and SHAs well-formed; option schemas and their defaults;
 `additive` only on `bool`/`list`; no `default` for `file`; `when` refers to existing options of the right type, and tests only options
-on `[tool-deps]`, product `when` and `defines`, only options and `os` on `[toolchains]` (`os` not with `default-recipe`) and
-`link.libraries`, only options and `platform` on `apple.frameworks`, naming Apple platforms and never the device of a
+on `[tool-deps]`, product `when` and `defines`, only options and `os` on `[toolchains]` (`os` not with `default-recipe`),
+`[tool] programs` and `link.libraries`, only options and `platform` on `apple.frameworks`, naming Apple platforms and never the device of a
 platform without its simulator or the other way round, only options and `host` on `[[resource]]`, `host` nowhere else; `link.libraries` names no C++ standard library
 (`runtime = "c++"` instead, 11); `requires-options` and `[[publish.check]]` set no `file` option; `[vars]` cover
 every supported slice with one type per variable; `build-on` non-empty, without repeats, environments of the targets of
@@ -954,7 +966,7 @@ is left aside (`index.md` 3.2).
 After fetching: the `license-files` of the source exist in it; patches apply.
 
 After building a slice: every library named by a product whose `when` holds was returned by
-`build.lua`; the programs it returns are those of `[tool] programs`, files in `slice.prefix`. A tree recipe returns `tree`; no text file of it names the work directory or the cache (`build-lua-api.md` 8).
+`build.lua`; the programs it returns are those of `[tool] programs` whose condition holds, files in `slice.prefix`. A tree recipe returns `tree`; no text file of it names the work directory or the cache (`build-lua-api.md` 8).
 
 A recipe that delivers its source (12.1): no `build.lua`; no `[[resource]]`, `[vars]`, `[options]`,
 `[deps]`, `[tool-deps]`, `[toolchains]`, `[tool]`, `[cmake]` or `linkage`; products with a name only; platforms

@@ -1158,10 +1158,11 @@ deliver = true
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `deliver` | boolean or array of program names | `false` | Build the tool for this machine though no recipe uses it, and copy it into the tools output: `true` with every program of the recipe's `[tool] programs`, a list with those named. |
+| `deliver` | boolean or array of program names | `false` | Build the tool for this machine though no recipe uses it, and copy it into the tools output: `true` with every program of the recipe's `[tool] programs` whose condition holds, a list with those named. |
 
 The programs named must be among the recipe's `[tool] programs`, and a recipe without them is not delivered; both fail
-resolution. The tools output gets the whole prefix of the tool slice either way (the programs may need files beside
+resolution. So does a program named whose condition (`recipe-toml.md` 3.1) does not hold with the options the tool gets,
+and `true` when none holds; the message names the condition, and `[tool-deps.<library>] options` sets the option. The tools output gets the whole prefix of the tool slice either way (the programs may need files beside
 them); only the programs named are in the files that give their paths.
 
 In `[deps.<library>]` the tool is the library's recipe (`recipe`, its variant for the machine's system) at exactly the
@@ -1347,4 +1348,4 @@ Reported after resolution: `cmake` of `[deps.<library>]` naming a product its re
 Reported during resolution: options against recipe schemas, version and platform availability,
 deployment versions, option conflicts between dependents, license policy, a `linkage` the recipe cannot
 build chosen for its library (a preference of a target table falls back, 5), a recipe id found in two indexes that `[index-of]` does not choose between (6.4), a delivered tool whose recipe
-builds no programs or not one the project names (7.1).
+builds no programs or not one the project names, or leaves it out by its condition (7.1).

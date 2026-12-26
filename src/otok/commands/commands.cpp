@@ -2679,33 +2679,6 @@ int search(parsed_command const& cmd, command_context& ctx)
     return 0;
 }
 
-std::string condition_text(condition const& c)
-{
-    std::string text;
-    auto const add = [&](std::string const& part) { text += (text.empty() ? "" : ", ") + part; };
-    if (c.option) {
-        if (c.has) add("option " + *c.option + " has " + *c.has);
-        else if (c.is) add("option " + *c.option + " is " + format_option_value(*c.is));
-        else add("option " + *c.option);
-    }
-    auto const names = [](std::vector<std::string> const& list) {
-        std::string joined;
-        for (std::string const& n : list) joined += (joined.empty() ? "" : "|") + n;
-        return joined;
-    };
-    if (c.os) add("os " + names(*c.os));
-    if (c.platform) add("platform " + names(*c.platform));
-    if (c.host) add("host " + names(*c.host));
-    if (c.arch) add("arch " + names(*c.arch));
-    if (c.linkage) add("linkage " + *c.linkage);
-    if (c.environment) {
-        std::vector<std::string> environments;
-        for (build_environment const& e : *c.environment) environments.push_back(e.text());
-        add("environment " + names(environments));
-    }
-    return text;
-}
-
 // A condition of a recipe (cli-json.md 2.2): the keys it has.
 nlohmann::json condition_json(condition const& c)
 {
@@ -2724,6 +2697,16 @@ nlohmann::json condition_json(condition const& c)
     }
     if (c.linkage) j["linkage"] = *c.linkage;
     if (c.negated) j["not"] = condition_json(*c.negated);
+    return j;
+}
+
+// The conditions of `[tool] programs` (cli-json.md 4.2.2): program → condition, those without one left out.
+nlohmann::json program_conditions_json(recipe const& r)
+{
+    nlohmann::json j = nlohmann::json::object();
+    for (tool_program const& p : r.programs) {
+        if (p.when) j[p.program] = condition_json(*p.when);
+    }
     return j;
 }
 
@@ -2771,7 +2754,8 @@ nlohmann::json variant_json(index_entry const& e, std::span<target_info const* c
     j["linkage"] = v.linkage;
     j["c-standard"] = v.standards.c ? nlohmann::json(v.standards.c->str()) : nlohmann::json(nullptr);
     j["cxx-standard"] = v.standards.cxx ? nlohmann::json(v.standards.cxx->str()) : nlohmann::json(nullptr);
-    j["programs"] = v.programs;
+    j["programs"] = v.program_names();
+    j["program-conditions"] = program_conditions_json(v);
     nlohmann::json options = nlohmann::json::array();
     for (option_schema const& o : v.options) {
         nlohmann::json item;
@@ -3050,7 +3034,9 @@ int info(parsed_command const& cmd, command_context& ctx)
     };
     // what a project may deliver (otok-toml.md 7.1) and recipes take as toolchains
     section("programs", [&](recipe const& v) {
-        return v.programs.empty() ? std::string{} : "  " + joined(v.programs, [](std::string const& p) { return p; }) + "\n";
+        return v.programs.empty() ? std::string{} : "  " + joined(v.programs, [](tool_program const& p) {
+            return p.program + (p.when ? " (when " + condition_text(*p.when) + ")" : "");
+        }) + "\n";
     });
     section("options", [](recipe const& v) {
         std::vector<std::vector<std::string>> lines;
@@ -3891,7 +3877,8 @@ int run_publish(parsed_command const& cmd, command_context& ctx)
         for (build_environment const& b : p.r->build_on) build_on.push_back(b.text());
         emit(ctx, "recipe", {{"recipe", publisher + "/" + p.r->name}, {"library", p.r->library}, {"variant", p.r->variant},
             {"version", p.r->version->str()}, {"revision", p.r->revision}, {"entry", p.addition->entry_path}, {"source", std::move(source)},
-            {"published", p.published}, {"build-on", std::move(build_on)}, {"programs", p.r->programs},
+            {"published", p.published}, {"build-on", std::move(build_on)}, {"programs", p.r->program_names()},
+            {"program-conditions", program_conditions_json(*p.r)},
             {"working-tree", p.working_tree ? nlohmann::json(absolute_path(p.tree)) : nlohmann::json(nullptr)}});
     }
 
